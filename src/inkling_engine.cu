@@ -104,6 +104,8 @@ InklingEngine::~InklingEngine() {
         if (d_dsa_qb[g]) cudaFree(d_dsa_qb[g]);
         if (d_dsa_idx_k[g]) cudaFree(d_dsa_idx_k[g]);
         if (d_dsa_idx_ks[g]) cudaFree(d_dsa_idx_ks[g]);
+        if (d_dsa_ksum[g]) cudaFree(d_dsa_ksum[g]);
+        if (d_dsa_vsum[g]) cudaFree(d_dsa_vsum[g]);
     }
     if (d_conv_state_buf) cudaFree(d_conv_state_buf);
     if (d_conv_bak_buf) cudaFree(d_conv_bak_buf);
@@ -784,7 +786,7 @@ void InklingEngine::alloc_workspace() {
     size_t state_off_f = 0;
     size_t hist_off_f = 0;
     for (int l = 0; l < kNumLayers; ++l) {
-        int ring = dense[l].is_global ? global_ring : SWA_WIN;
+        int ring = dense[l].is_global ? global_ring : SWA_RING;
         if (dense[l].is_global && cfg.kv_fp8) {
             int g = l / 6;
             size_t nb_fp8 = static_cast<size_t>(KV_HEADS) * ring * HEAD_DIM * sizeof(__nv_fp8_e4m3);
@@ -806,7 +808,11 @@ void InklingEngine::alloc_workspace() {
             size_t nb_is = static_cast<size_t>(KV_HEADS) * ring * sizeof(half);
             INKD_CUDA_CHECK(cudaMalloc(&d_dsa_idx_k[g], nb_ik));
             INKD_CUDA_CHECK(cudaMalloc(&d_dsa_idx_ks[g], nb_is));
-            kv_bytes += nb_ik + nb_is;
+            dsa_max_blks = (global_ring / kDsaPrefixBlk) + 2;
+            size_t nb_ps = static_cast<size_t>(KV_HEADS) * dsa_max_blks * HEAD_DIM * sizeof(float);
+            INKD_CUDA_CHECK(cudaMalloc(&d_dsa_ksum[g], nb_ps));
+            INKD_CUDA_CHECK(cudaMalloc(&d_dsa_vsum[g], nb_ps));
+            kv_bytes += nb_ik + nb_is + 2 * nb_ps;
         }
 
         auto reg_site = [&](float*& st_ptr, float*& hist_ptr, int C) {
@@ -829,8 +835,8 @@ void InklingEngine::alloc_workspace() {
     }
     INKD_CUDA_CHECK(cudaMalloc(&d_rewind_sites, h_sites.size() * sizeof(InkRewindSite)));
     INKD_CUDA_CHECK(cudaMemcpy(d_rewind_sites, h_sites.data(), h_sites.size() * sizeof(InkRewindSite), cudaMemcpyHostToDevice));
-    fprintf(stderr, "[inkd-kv] Allocated 40 SWA (W=%d) + 8 Global (ring=%d, %s%s) KV cache: %.2f GiB\n",
-            SWA_WIN, global_ring, cfg.kv_fp8 ? "FP8" : "BF16", dsa_enabled ? "+DSA_idx" : "", kv_bytes / double(1ull << 30));
+    fprintf(stderr, "[inkd-kv] Allocated 40 SWA (W=%d, ring=%d) + 8 Global (ring=%d, %s%s) KV cache: %.2f GiB\n",
+            SWA_WIN, SWA_RING, global_ring, cfg.kv_fp8 ? "FP8" : "BF16", dsa_enabled ? "+DSA_idx" : "", kv_bytes / double(1ull << 30));
 
     INKD_CUDA_CHECK(cudaMalloc(&d_embed_gather, static_cast<size_t>(R) * H * sizeof(uint16_t)));
     INKD_CUDA_CHECK(cudaMalloc(&d_iota_ids, R * sizeof(int)));
@@ -978,14 +984,15 @@ void InklingEngine::alloc_workspace() {
     }
 
     const size_t max_tiles = (static_cast<size_t>(R) * 6 + 63) / 64;
+    max_swa_segs = 1 + (R + SWA_WIN - 1) / SWA_WIN;
     INKD_CUDA_CHECK(cudaMalloc(&d_rpos, R * sizeof(int)));
     INKD_CUDA_CHECK(cudaMalloc(&d_rseg, R * sizeof(int)));
-    INKD_CUDA_CHECK(cudaMalloc(&d_segs, sizeof(InkSeg)));
+    INKD_CUDA_CHECK(cudaMalloc(&d_segs, static_cast<size_t>(max_swa_segs) * sizeof(InkSeg)));
     INKD_CUDA_CHECK(cudaMalloc(&d_tiles, max_tiles * sizeof(int2)));
     INKD_CUDA_CHECK(cudaHostAlloc(&h_emb_pin, static_cast<size_t>(R) * H * sizeof(uint16_t), cudaHostAllocDefault));
     INKD_CUDA_CHECK(cudaHostAlloc(&h_rpos_pin, static_cast<size_t>(R) * sizeof(int), cudaHostAllocDefault));
     INKD_CUDA_CHECK(cudaHostAlloc(&h_rseg_pin, static_cast<size_t>(R) * sizeof(int), cudaHostAllocDefault));
-    INKD_CUDA_CHECK(cudaHostAlloc(&h_seg_pin, sizeof(InkSeg), cudaHostAllocDefault));
+    INKD_CUDA_CHECK(cudaHostAlloc(&h_seg_pin, static_cast<size_t>(max_swa_segs) * sizeof(InkSeg), cudaHostAllocDefault));
     INKD_CUDA_CHECK(cudaHostAlloc(&h_tiles_pin, max_tiles * sizeof(int2), cudaHostAllocDefault));
     INKD_CUDA_CHECK(cudaHostAlloc(&h_greedy_pin, MTP_BLOCK * sizeof(int), cudaHostAllocDefault));
     INKD_CUDA_CHECK(cudaHostAlloc(&h_mtp_walk_pin, MTP_BLOCK * sizeof(int), cudaHostAllocDefault));
@@ -1035,6 +1042,7 @@ void InklingEngine::alloc_workspace() {
 void InklingEngine::reset_state() {
     cur_pos = 0;
     mtp_pos = 0;
+    for (int g = 0; g < 8; ++g) dsa_prefix_blks_done[g] = 0;
     INKD_CUDA_CHECK(cudaMemsetAsync(d_conv_state_buf, 0, conv_state_bytes, compute_stream));
     INKD_CUDA_CHECK(cudaStreamSynchronize(compute_stream));
 }
@@ -1107,7 +1115,15 @@ void InklingEngine::forward_chunk(
         h_rpos_pin[r] = cur_pos + r;
         h_rseg_pin[r] = 0;
     }
-    *reinterpret_cast<InkSeg*>(h_seg_pin) = InkSeg{0, rows, cur_pos, 0, 0};
+    InkSeg* segs_h = reinterpret_cast<InkSeg*>(h_seg_pin);
+    segs_h[0] = InkSeg{0, rows, cur_pos, 0, 0};
+    int n_segs = 1;
+    if (rows > SWA_WIN) {
+        for (int m0 = 0; m0 < rows; m0 += SWA_WIN) {
+            int mc = std::min(SWA_WIN, rows - m0);
+            segs_h[n_segs++] = InkSeg{m0, mc, cur_pos + m0, 0, 0};
+        }
+    }
     int n_tiles = (rows * (Q_HEADS / KV_HEADS) + 63) / 64;
     for (int t = 0; t < n_tiles; ++t) h_tiles_pin[t] = make_int2(0, t * 64);
 
@@ -1115,7 +1131,7 @@ void InklingEngine::forward_chunk(
     launch_ink2_embed(d_iota_ids, d_embed_gather, d_embed_norm, d_p, rows, H, 1e-6f, st);
     INKD_CUDA_CHECK(cudaMemcpyAsync(d_rpos, h_rpos_pin, static_cast<size_t>(rows) * sizeof(int), cudaMemcpyHostToDevice, st));
     INKD_CUDA_CHECK(cudaMemcpyAsync(d_rseg, h_rseg_pin, static_cast<size_t>(rows) * sizeof(int), cudaMemcpyHostToDevice, st));
-    INKD_CUDA_CHECK(cudaMemcpyAsync(d_segs, h_seg_pin, sizeof(InkSeg), cudaMemcpyHostToDevice, st));
+    INKD_CUDA_CHECK(cudaMemcpyAsync(d_segs, h_seg_pin, static_cast<size_t>(n_segs) * sizeof(InkSeg), cudaMemcpyHostToDevice, st));
     INKD_CUDA_CHECK(cudaMemcpyAsync(d_tiles, h_tiles_pin, static_cast<size_t>(n_tiles) * sizeof(int2), cudaMemcpyHostToDevice, st));
 
     const bool wide_mix = (rows > 8);
@@ -1154,8 +1170,10 @@ void InklingEngine::forward_chunk(
     for (int l = 0; l < kNumLayers; ++l) {
         const auto& ly = dense[l];
         const bool do_lookahead = (cfg.lookahead_max > 0) && (rows <= MTP_BLOCK) && (l >= cfg.lookahead_min_layer) && (l >= 1);
-        const bool use_graph = cfg.enable_graphs && !cfg.profile && !do_lookahead && !dsa_dump.active && (rows <= MTP_BLOCK);
         const int pos_hi_g = cur_pos + rows - 1;
+        const int dsa_want_blk = (ly.is_global && dsa_enabled) ? std::max(0, (pos_hi_g - 32) / kDsaPrefixBlk) : 0;
+        const bool dsa_need_prefix = (ly.is_global && dsa_enabled && dsa_want_blk > dsa_prefix_blks_done[l / 6]);
+        const bool use_graph = cfg.enable_graphs && !cfg.profile && !do_lookahead && !dsa_dump.active && !dsa_need_prefix && (rows <= MTP_BLOCK);
         const int dyn_z_g = ly.is_global
             ? ((pos_hi_g / 1024) + 1)
             : ((pos_hi_g / 256) - (std::max(0, cur_pos - SWA_WIN + 1) / 256) + 1);
@@ -1396,100 +1414,128 @@ void InklingEngine::forward_chunk(
 
         // 2d. Prep + Relative bias table + Attention + Merge
         auto ta = tic();
-        int ring = ly.is_global ? global_ring : SWA_WIN;
-        if (ly.is_global && cfg.kv_fp8) {
-            int g = l / 6;
-            dim3 gprep(rows, Q_HEADS + 2 * KV_HEADS, 1);
-            ink_prep_global_fp8<<<gprep, 32, 0, st>>>(
-                q_ptr, d_k_conv, d_v_conv, r_ptr,
-                ly.d_q_scale, ly.d_rel_scale, d_rpos,
-                d_q_prep, d_rel_prep,
-                d_kc_fp8[g], d_kc_sf[g], d_vc_fp8[g], d_vc_sf[g],
-                Q_HEADS, KV_HEADS, ring,
-                22.627416997969522f, 8.0f, 8192.0f, 0.1f, 1e-6f);
-        } else {
-            launch_ink2_prep(
-                q_ptr, d_k_conv, d_v_conv, r_ptr,
-                ly.d_q_scale, ly.d_rel_scale, d_rpos, d_rseg, reinterpret_cast<const InkSeg*>(d_segs),
-                d_q_prep, d_rel_prep, d_kc[l], d_vc[l],
-                rows, Q_HEADS, KV_HEADS, ring, ly.is_global ? 1 : 0,
-                22.627416997969522f, 8.0f, 8192.0f, 0.1f, 1e-6f, st);
-        }
-        if (ly.is_global && dsa_enabled) {
-            int g = l / 6;
-            dim3 gpk(rows, KV_HEADS, 1);
-            if (cfg.kv_fp8) {
-                ink_dsa_project_k<true><<<gpk, 32, 0, st>>>(
-                    d_kc_fp8[g], d_kc_sf[g], d_dsa_wk[g], d_rpos, d_dsa_idx_k[g], d_dsa_idx_ks[g], ring);
-            } else {
-                ink_dsa_project_k<false><<<gpk, 32, 0, st>>>(
-                    d_kc[l], nullptr, d_dsa_wk[g], d_rpos, d_dsa_idx_k[g], d_dsa_idx_ks[g], ring);
-            }
-        }
-
-        if (ly.is_global && dsa_dump.active) {
-            int g = l / 6;
-            std::vector<int> sel_rows;
-            sel_rows.reserve(rows);
-            for (int r = 0; r < rows; ++r) {
-                int pos = cur_pos + r;
-                if (pos >= dsa_dump.q_min_pos &&
-                    (((pos - dsa_dump.q_min_pos) % dsa_dump.q_stride == 0) ||
-                     (pos >= dsa_dump.total_len - dsa_dump.q_tail))) {
-                    sel_rows.push_back(r);
-                    if (g == 0) dsa_dump.q_pos_recorded.push_back(pos);
-                }
-            }
-            if (!sel_rows.empty()) {
-                INKD_CUDA_CHECK(cudaStreamSynchronize(st));
-                auto dump_rows = [&](const uint16_t* d_src, int cols, const char* tag) {
-                    std::vector<uint16_t> h_all(static_cast<size_t>(rows) * cols);
-                    INKD_CUDA_CHECK(cudaMemcpy(h_all.data(), d_src, h_all.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-                    std::vector<uint16_t> h_sel(static_cast<size_t>(sel_rows.size()) * cols);
-                    for (size_t i = 0; i < sel_rows.size(); ++i) {
-                        std::memcpy(h_sel.data() + i * cols,
-                                    h_all.data() + static_cast<size_t>(sel_rows[i]) * cols,
-                                    static_cast<size_t>(cols) * sizeof(uint16_t));
-                    }
-                    char pbuf[512];
-                    snprintf(pbuf, sizeof(pbuf), "%s/%s_g%d.bf16", dsa_dump.out_dir.c_str(), tag, g);
-                    FILE* fp = fopen(pbuf, "ab");
-                    if (!fp) throw std::runtime_error(std::string("Failed to open ") + pbuf);
-                    fwrite(h_sel.data(), sizeof(uint16_t), h_sel.size(), fp);
-                    fclose(fp);
-                };
-                dump_rows(d_q_prep, Q_DIM, "q_prep");
-                dump_rows(d_rel_prep, REL_DIM, "rel_prep");
-                dump_rows(d_sink, Q_HEADS, "sink");
-                if (dsa_dump.dump_qin) dump_rows(q_in, H, "q_in");
-            }
-        }
-
+        int ring = ly.is_global ? global_ring : SWA_RING;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HEAD_DIM));
         const int pos_hi = cur_pos + rows - 1;
         if (!ly.is_global) {
             const int chunk = 256;
-            if (rows > 16) {
-                // Fused 128-pair 2-stage cp.async SWA prompt attention: computes rel bias in-place + sink + gate!
-                launch_ink2_attn_slide(
-                    d_q_prep, d_kc[l], d_vc[l], d_rel_prep, ly.d_rel_proj,
-                    reinterpret_cast<const InkSeg*>(d_segs), d_sink, g_ptr, d_att_out,
-                    rows, Q_HEADS, KV_HEADS, ring, SWA_WIN, chunk, attn_scale, st);
+            if (rows > SWA_WIN) {
+                // Micro-tile local SWA prep + slide attention in SWA_WIN=1024 slices inside SWA_RING=2048 so prep NEVER
+                // overwrites live keys needed by earlier queries in the chunk (100% causally exact for arbitrary --chunk!).
+                for (int s = 0, m0 = 0; m0 < rows; ++s, m0 += SWA_WIN) {
+                    const int mc = std::min(SWA_WIN, rows - m0);
+                    launch_ink2_prep(
+                        q_ptr + static_cast<size_t>(m0) * Q_DIM,
+                        d_k_conv + static_cast<size_t>(m0) * KV_DIM,
+                        d_v_conv + static_cast<size_t>(m0) * KV_DIM,
+                        r_ptr + static_cast<size_t>(m0) * REL_DIM,
+                        ly.d_q_scale, ly.d_rel_scale, d_rpos + m0, d_rseg + m0, reinterpret_cast<const InkSeg*>(d_segs),
+                        d_q_prep + static_cast<size_t>(m0) * Q_DIM,
+                        d_rel_prep + static_cast<size_t>(m0) * REL_DIM,
+                        d_kc[l], d_vc[l],
+                        mc, Q_HEADS, KV_HEADS, SWA_RING, 0,
+                        22.627416997969522f, 8.0f, 8192.0f, 0.1f, 1e-6f, st);
+                    launch_ink2_attn_slide(
+                        d_q_prep, d_kc[l], d_vc[l], d_rel_prep, ly.d_rel_proj,
+                        reinterpret_cast<const InkSeg*>(d_segs) + (1 + s), d_sink, g_ptr, d_att_out,
+                        mc, Q_HEADS, KV_HEADS, SWA_RING, SWA_WIN, chunk, attn_scale, st);
+                }
             } else {
-                launch_ink2_rel_table(d_rel_prep, ly.d_rel_proj, d_rel_tab, rows * Q_HEADS, st);
-                const int tile_lo = std::max(0, cur_pos - SWA_WIN + 1);
-                const int grid_z = (pos_hi / chunk) - (tile_lo / chunk) + 1;
-                const int chunks_stride = 6;
-                launch_ink2_attn(
-                    d_q_prep, d_kc[l], d_vc[l], d_rel_tab,
-                    reinterpret_cast<const InkSeg*>(d_segs), d_tiles, d_part_o, d_part_ml,
-                    n_tiles, grid_z, Q_HEADS, KV_HEADS, ring, SWA_WIN, chunk, 0, chunks_stride,
-                    attn_scale, 0, false, st);
-                launch_ink2_merge(
-                    d_part_o, d_part_ml, d_sink, g_ptr, d_rpos, d_att_out,
-                    rows, Q_HEADS, SWA_WIN, chunk, 0, chunks_stride, 1, st);
+                launch_ink2_prep(
+                    q_ptr, d_k_conv, d_v_conv, r_ptr,
+                    ly.d_q_scale, ly.d_rel_scale, d_rpos, d_rseg, reinterpret_cast<const InkSeg*>(d_segs),
+                    d_q_prep, d_rel_prep, d_kc[l], d_vc[l],
+                    rows, Q_HEADS, KV_HEADS, SWA_RING, 0,
+                    22.627416997969522f, 8.0f, 8192.0f, 0.1f, 1e-6f, st);
+                if (rows > 16) {
+                    launch_ink2_attn_slide(
+                        d_q_prep, d_kc[l], d_vc[l], d_rel_prep, ly.d_rel_proj,
+                        reinterpret_cast<const InkSeg*>(d_segs), d_sink, g_ptr, d_att_out,
+                        rows, Q_HEADS, KV_HEADS, SWA_RING, SWA_WIN, chunk, attn_scale, st);
+                } else {
+                    launch_ink2_rel_table(d_rel_prep, ly.d_rel_proj, d_rel_tab, rows * Q_HEADS, st);
+                    const int tile_lo = std::max(0, cur_pos - SWA_WIN + 1);
+                    const int grid_z = (pos_hi / chunk) - (tile_lo / chunk) + 1;
+                    const int chunks_stride = 6;
+                    launch_ink2_attn(
+                        d_q_prep, d_kc[l], d_vc[l], d_rel_tab,
+                        reinterpret_cast<const InkSeg*>(d_segs), d_tiles, d_part_o, d_part_ml,
+                        n_tiles, grid_z, Q_HEADS, KV_HEADS, SWA_RING, SWA_WIN, chunk, 0, chunks_stride,
+                        attn_scale, 0, false, st);
+                    launch_ink2_merge(
+                        d_part_o, d_part_ml, d_sink, g_ptr, d_rpos, d_att_out,
+                        rows, Q_HEADS, SWA_WIN, chunk, 0, chunks_stride, 1, st);
+                }
             }
         } else {
+            if (cfg.kv_fp8) {
+                int g = l / 6;
+                dim3 gprep(rows, Q_HEADS + 2 * KV_HEADS, 1);
+                ink_prep_global_fp8<<<gprep, 32, 0, st>>>(
+                    q_ptr, d_k_conv, d_v_conv, r_ptr,
+                    ly.d_q_scale, ly.d_rel_scale, d_rpos,
+                    d_q_prep, d_rel_prep,
+                    d_kc_fp8[g], d_kc_sf[g], d_vc_fp8[g], d_vc_sf[g],
+                    Q_HEADS, KV_HEADS, ring,
+                    22.627416997969522f, 8.0f, 8192.0f, 0.1f, 1e-6f);
+            } else {
+                launch_ink2_prep(
+                    q_ptr, d_k_conv, d_v_conv, r_ptr,
+                    ly.d_q_scale, ly.d_rel_scale, d_rpos, d_rseg, reinterpret_cast<const InkSeg*>(d_segs),
+                    d_q_prep, d_rel_prep, d_kc[l], d_vc[l],
+                    rows, Q_HEADS, KV_HEADS, ring, 1,
+                    22.627416997969522f, 8.0f, 8192.0f, 0.1f, 1e-6f, st);
+            }
+            if (dsa_enabled) {
+                int g = l / 6;
+                dim3 gpk(rows, KV_HEADS, 1);
+                if (cfg.kv_fp8) {
+                    ink_dsa_project_k<true><<<gpk, 32, 0, st>>>(
+                        d_kc_fp8[g], d_kc_sf[g], d_dsa_wk[g], d_rpos, d_dsa_idx_k[g], d_dsa_idx_ks[g], ring);
+                } else {
+                    ink_dsa_project_k<false><<<gpk, 32, 0, st>>>(
+                        d_kc[l], nullptr, d_dsa_wk[g], d_rpos, d_dsa_idx_k[g], d_dsa_idx_ks[g], ring);
+                }
+            }
+
+            if (dsa_dump.active) {
+                int g = l / 6;
+                std::vector<int> sel_rows;
+                sel_rows.reserve(rows);
+                for (int r = 0; r < rows; ++r) {
+                    int pos = cur_pos + r;
+                    if (pos >= dsa_dump.q_min_pos &&
+                        (((pos - dsa_dump.q_min_pos) % dsa_dump.q_stride == 0) ||
+                         (pos >= dsa_dump.total_len - dsa_dump.q_tail))) {
+                        sel_rows.push_back(r);
+                        if (g == 0) dsa_dump.q_pos_recorded.push_back(pos);
+                    }
+                }
+                if (!sel_rows.empty()) {
+                    INKD_CUDA_CHECK(cudaStreamSynchronize(st));
+                    auto dump_rows = [&](const uint16_t* d_src, int cols, const char* tag) {
+                        std::vector<uint16_t> h_all(static_cast<size_t>(rows) * cols);
+                        INKD_CUDA_CHECK(cudaMemcpy(h_all.data(), d_src, h_all.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                        std::vector<uint16_t> h_sel(static_cast<size_t>(sel_rows.size()) * cols);
+                        for (size_t i = 0; i < sel_rows.size(); ++i) {
+                            std::memcpy(h_sel.data() + i * cols,
+                                        h_all.data() + static_cast<size_t>(sel_rows[i]) * cols,
+                                        static_cast<size_t>(cols) * sizeof(uint16_t));
+                        }
+                        char pbuf[512];
+                        snprintf(pbuf, sizeof(pbuf), "%s/%s_g%d.bf16", dsa_dump.out_dir.c_str(), tag, g);
+                        FILE* fp = fopen(pbuf, "ab");
+                        if (!fp) throw std::runtime_error(std::string("Failed to open ") + pbuf);
+                        fwrite(h_sel.data(), sizeof(uint16_t), h_sel.size(), fp);
+                        fclose(fp);
+                    };
+                    dump_rows(d_q_prep, Q_DIM, "q_prep");
+                    dump_rows(d_rel_prep, REL_DIM, "rel_prep");
+                    dump_rows(d_sink, Q_HEADS, "sink");
+                    if (dsa_dump.dump_qin) dump_rows(q_in, H, "q_in");
+                }
+            }
+
             if (rows >= 32) {
                 // Tensor-Core rel_table GEMM on 8 global layers: tab[rows*48, 1024] = rel[rows*48, 16] @ proj[16, 1024]!
                 float alpha = 1.0f, beta = 0.0f;
@@ -1537,6 +1583,17 @@ void InklingEngine::forward_chunk(
                 const half* vs_p = cfg.kv_fp8 ? d_vc_sf[g] : nullptr;
 
                 if (dsa_enabled) {
+                    if (dsa_want_blk > dsa_prefix_blks_done[g]) {
+                        int b_lo = dsa_prefix_blks_done[g] + 1;
+                        if (cfg.kv_fp8) {
+                            ink_dsa_update_kv_prefix<true><<<KV_HEADS, 128, 0, st>>>(
+                                kc_p, ks_p, vc_p, vs_p, d_dsa_ksum[g], d_dsa_vsum[g], ring, dsa_max_blks, b_lo, dsa_want_blk);
+                        } else {
+                            ink_dsa_update_kv_prefix<false><<<KV_HEADS, 128, 0, st>>>(
+                                kc_p, ks_p, vc_p, vs_p, d_dsa_ksum[g], d_dsa_vsum[g], ring, dsa_max_blks, b_lo, dsa_want_blk);
+                        }
+                        dsa_prefix_blks_done[g] = dsa_want_blk;
+                    }
                     dim3 gpq(rows, Q_HEADS, 1);
                     ink_dsa_project_q<<<gpq, 32, 0, st>>>(d_q_prep, d_dsa_wq[g], d_dsa_alpha[g], d_dsa_idx_q, d_dsa_idx_qs);
                 }
@@ -1560,17 +1617,19 @@ void InklingEngine::forward_chunk(
                     const int n_splits = 8;
                     dim3 gatt(rows, KV_HEADS, n_splits);
                     if (cfg.kv_fp8) {
-                        ink_dsa_attn_sparse<true, true><<<gatt, 192, 0, st>>>(
-                            d_q_prep, kc_p, ks_p, vc_p, vs_p, d_rel_tab, d_sink, g_ptr, d_rpos, d_dsa_topk,
-                            d_att_out, d_part_o, d_part_ml, 0, ring, cfg.dsa_topk, dsa_enabled ? 1 : 0, n_splits, attn_scale);
+                        ink_dsa_attn_decode_split<true><<<gatt, 192, 0, st>>>(
+                            d_q_prep, kc_p, ks_p, vc_p, vs_p, d_rel_tab, d_rpos, d_dsa_topk,
+                            d_part_o, d_part_ml, ring, cfg.dsa_topk, dsa_enabled ? 1 : 0, n_splits, attn_scale);
                     } else {
-                        ink_dsa_attn_sparse<false, true><<<gatt, 192, 0, st>>>(
-                            d_q_prep, kc_p, ks_p, vc_p, vs_p, d_rel_tab, d_sink, g_ptr, d_rpos, d_dsa_topk,
-                            d_att_out, d_part_o, d_part_ml, 0, ring, cfg.dsa_topk, dsa_enabled ? 1 : 0, n_splits, attn_scale);
+                        ink_dsa_attn_decode_split<false><<<gatt, 192, 0, st>>>(
+                            d_q_prep, kc_p, ks_p, vc_p, vs_p, d_rel_tab, d_rpos, d_dsa_topk,
+                            d_part_o, d_part_ml, ring, cfg.dsa_topk, dsa_enabled ? 1 : 0, n_splits, attn_scale);
                     }
-                    ink_dsa_merge_splits<<<rows * Q_HEADS, 128, 0, st>>>(d_part_o, d_part_ml, d_sink, g_ptr, d_att_out, n_splits);
+                    ink_dsa_merge_splits<<<rows * Q_HEADS, 128, 0, st>>>(
+                        d_part_o, d_part_ml, d_q_prep, dsa_enabled ? d_dsa_ksum[g] : nullptr, dsa_enabled ? d_dsa_vsum[g] : nullptr,
+                        d_sink, g_ptr, d_rpos, d_att_out, n_splits, dsa_max_blks, cfg.dsa_topk, dsa_enabled ? 1 : 0, attn_scale, cfg.dsa_virt_c);
                 } else {
-                    // Prefill micro-tiled over dsa_m_tile (32 rows -> only 32-128 MiB temp score buffer even at 256K!)
+                    // Prefill micro-tiled over dsa_m_tile + Native Tensor Core m16n8k16 Sparse Attention!
                     for (int m0 = 0; m0 < rows; m0 += dsa_m_tile) {
                         const int mc = std::min(dsa_m_tile, rows - m0);
                         const int tile_pos_hi = cur_pos + m0 + mc - 1;
@@ -1590,13 +1649,15 @@ void InklingEngine::forward_chunk(
                         }
                         dim3 gatt(mc, KV_HEADS, 1);
                         if (cfg.kv_fp8) {
-                            ink_dsa_attn_sparse<true, false><<<gatt, 192, 0, st>>>(
+                            ink_dsa_attn_prefill_tc<true><<<gatt, 128, 0, st>>>(
                                 d_q_prep, kc_p, ks_p, vc_p, vs_p, d_rel_tab, d_sink, g_ptr, d_rpos, d_dsa_topk,
-                                d_att_out, nullptr, nullptr, m0, ring, cfg.dsa_topk, dsa_enabled ? 1 : 0, 1, attn_scale);
+                                dsa_enabled ? d_dsa_ksum[g] : nullptr, dsa_enabled ? d_dsa_vsum[g] : nullptr,
+                                d_att_out, m0, ring, dsa_max_blks, cfg.dsa_topk, dsa_enabled ? 1 : 0, attn_scale, cfg.dsa_virt_c);
                         } else {
-                            ink_dsa_attn_sparse<false, false><<<gatt, 192, 0, st>>>(
+                            ink_dsa_attn_prefill_tc<false><<<gatt, 128, 0, st>>>(
                                 d_q_prep, kc_p, ks_p, vc_p, vs_p, d_rel_tab, d_sink, g_ptr, d_rpos, d_dsa_topk,
-                                d_att_out, nullptr, nullptr, m0, ring, cfg.dsa_topk, dsa_enabled ? 1 : 0, 1, attn_scale);
+                                dsa_enabled ? d_dsa_ksum[g] : nullptr, dsa_enabled ? d_dsa_vsum[g] : nullptr,
+                                d_att_out, m0, ring, dsa_max_blks, cfg.dsa_topk, dsa_enabled ? 1 : 0, attn_scale, cfg.dsa_virt_c);
                         }
                     }
                 }
@@ -2042,13 +2103,17 @@ void InklingEngine::mtp_absorb(int start_pos, int rows) {
         H * sizeof(uint16_t), cudaMemcpyDeviceToDevice, st));
 
     // Project fused ctx KV directly into d_mtp_ctx_kv (1 GEMV/layer, zero pack kernel!)
+    // For the 4 SWA MTP layers (ring = SWA_WIN + MTP_BLOCK), only the trailing min(rows, SWA_WIN) tokens
+    // can ever be read, so skipping earlier rows both eliminates concurrent ring-slot races AND speeds up prefill!
     for (int l = 0; l < MTP_LAYERS; ++l) {
         const auto& ml = mtp.layers[l];
-        const uint16_t* fin = d_mtp_fused + static_cast<size_t>(l) * rows * H;
-        linear_forward(ml.ctx_kv_proj, fin, rows, d_mtp_ctx_kv, false, st);
+        const int skip = ml.is_global ? 0 : std::max(0, rows - SWA_WIN);
+        const int n_abs = rows - skip;
+        const uint16_t* fin = d_mtp_fused + (static_cast<size_t>(l) * rows + skip) * H;
+        linear_forward(ml.ctx_kv_proj, fin, n_abs, d_mtp_ctx_kv, false, st);
         int ring = ml.is_global ? (global_ring + MTP_BLOCK) : (SWA_WIN + MTP_BLOCK);
         launch_dsp_qk(d_mtp_ctx_kv, nullptr, ml.d_k_norm_ctx, nullptr, d_mtp_kc[l], d_mtp_vc[l],
-                      2 * KV_DIM, rows, 0, KV_HEADS, ring, start_pos, 1e-6f, 1e6f, st);
+                      2 * KV_DIM, n_abs, 0, KV_HEADS, ring, start_pos + skip, 1e-6f, 1e6f, st);
     }
     mtp_pos = start_pos + rows;
     if (cfg.profile) {

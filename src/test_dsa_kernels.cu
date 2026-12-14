@@ -1,4 +1,7 @@
-// Exact CPU-vs-GPU unit test for all 7 Blackwell sm_120a Gate-2 DSA + FP8 Global KV kernels!
+// Exact CPU-vs-GPU unit test for ALL Gate-2 v2 Blackwell sm_120a DSA + FP8 Global KV kernels:
+//   1. FP8 TC mma.m16n8k32 + Warp-Register 6-head LogSumExp vs CPU FP64
+//   2. 100% Deterministic Sorted O(L) Radix-Histogram Top-K (strictly ascending + exact threshold!)
+//   3. Tensor Core m16n8k16 Prefill Sparse Attention + Causal Virtual Summary Token vs Decode Split-K vs CPU FP64!
 #include "inkd_dsa.cuh"
 #include <algorithm>
 #include <cmath>
@@ -39,19 +42,20 @@ int main() {
 
     const int ring = 4096;
     const int L = 3600;
-    const int rows = 13;  // deliberately non-multiple of 2 and 8 to test tail edges!
+    const int rows = 13;
     const int q_start = L - rows;
-    const int k_far = 512; // test sparse path (pos >= 64 + 1024 + 512 = 1600)
+    const int k_far = 512;
+    const int max_blks = (ring / kDsaPrefixBlk) + 2;
+    const float virt_c = 0.25f;
 
-    // 1. Random inputs: k_cache [8, ring, 128], v_cache [8, ring, 128], q_prep [rows, 48, 128], wk, wq, alpha, qb
     std::vector<uint16_t> h_kc(8 * ring * 128, 0), h_vc(8 * ring * 128, 0);
     std::vector<uint16_t> h_qp(rows * 48 * 128), h_rt(rows * 48 * 1024), h_sk(rows * 48), h_gt(rows * 48 * 128);
     std::vector<float> h_wk(8 * 128 * 32), h_wq(48 * 128 * 32), h_alpha(48), h_qb(48);
     for (int g = 0; g < 8; ++g)
         for (int s = 0; s < L; ++s)
             for (int d = 0; d < 128; ++d) {
-                h_kc[(g * ring + s) * 128 + d] = f2bf(nd(rng));
-                h_vc[(g * ring + s) * 128 + d] = f2bf(nd(rng));
+                h_kc[(g * ring + s) * 128 + d] = f2bf(nd(rng) + 0.1f);
+                h_vc[(g * ring + s) * 128 + d] = f2bf(nd(rng) - 0.05f);
             }
     for (auto& x : h_qp) x = f2bf(nd(rng));
     for (auto& x : h_rt) x = f2bf(nd(rng) * 0.2f);
@@ -66,7 +70,7 @@ int main() {
     for (int i = 0; i < rows; ++i) h_rpos[i] = q_start + i;
 
     uint16_t *d_kc, *d_vc, *d_qp, *d_rt, *d_sk, *d_gt, *d_out_pf, *d_out_dec, *d_scores;
-    float *d_wk, *d_wq, *d_alpha, *d_qb, *d_iqs, *d_po;
+    float *d_wk, *d_wq, *d_alpha, *d_qb, *d_iqs, *d_po, *d_ksum, *d_vsum;
     float2 *d_pml;
     __nv_fp8_e4m3 *d_ik, *d_iq;
     half *d_iks;
@@ -87,6 +91,8 @@ int main() {
 
     CK(cudaMalloc(&d_ik, 8 * ring * 32));
     CK(cudaMalloc(&d_iks, 8 * ring * 2));
+    CK(cudaMalloc(&d_ksum, 8 * max_blks * 128 * 4));
+    CK(cudaMalloc(&d_vsum, 8 * max_blks * 128 * 4));
     CK(cudaMalloc(&d_iq, rows * 48 * 32));
     CK(cudaMalloc(&d_iqs, rows * 48 * 4));
     CK(cudaMalloc(&d_scores, rows * 8 * ring * 2));
@@ -96,8 +102,8 @@ int main() {
     CK(cudaMalloc(&d_po, rows * 48 * 8 * 128 * 4));
     CK(cudaMalloc(&d_pml, rows * 48 * 8 * sizeof(float2)));
 
-    // Run GPU kernels!
     ink_dsa_project_k<false><<<dim3(L, 8), 32>>>(d_kc, nullptr, d_wk, d_kpos, d_ik, d_iks, ring);
+    ink_dsa_update_kv_prefix<false><<<8, 128>>>(d_kc, nullptr, d_vc, nullptr, d_ksum, d_vsum, ring, max_blks, 1, (L - 32) / kDsaPrefixBlk);
     ink_dsa_project_q<<<dim3(rows, 48), 32>>>(d_qp, d_wq, d_alpha, d_iq, d_iqs);
     int max_far_hi = (q_start + rows - 1) - kDsaWLocal;
     int n_kblk = ((max_far_hi - kDsaWSink + 1) + 2047) / 2048;
@@ -105,16 +111,16 @@ int main() {
         d_iq, d_iqs, d_ik, d_iks, d_qb, d_rpos, d_scores, 0, rows, ring, 2048, max_far_hi, ring);
     ink_dsa_topk_hist<<<dim3(rows, 8), 256>>>(d_scores, d_rpos, d_topk, 0, ring, k_far);
     const float sc = 1.0f / sqrtf(128.0f);
-    ink_dsa_attn_sparse<false, false><<<dim3(rows, 8), 192>>>(
+    ink_dsa_attn_prefill_tc<false><<<dim3(rows, 8), 128>>>(
         d_qp, d_kc, nullptr, d_vc, nullptr, d_rt, d_sk, d_gt, d_rpos, d_topk,
-        d_out_pf, nullptr, nullptr, 0, ring, k_far, 1, 1, sc);
-    ink_dsa_attn_sparse<false, true><<<dim3(rows, 8, 8), 192>>>(
-        d_qp, d_kc, nullptr, d_vc, nullptr, d_rt, d_sk, d_gt, d_rpos, d_topk,
-        d_out_dec, d_po, d_pml, 0, ring, k_far, 1, 8, sc);
-    ink_dsa_merge_splits<<<rows * 48, 128>>>(d_po, d_pml, d_sk, d_gt, d_out_dec, 8);
+        d_ksum, d_vsum, d_out_pf, 0, ring, max_blks, k_far, 1, sc, virt_c);
+    ink_dsa_attn_decode_split<false><<<dim3(rows, 8, 8), 192>>>(
+        d_qp, d_kc, nullptr, d_vc, nullptr, d_rt, d_rpos, d_topk,
+        d_po, d_pml, ring, k_far, 1, 8, sc);
+    ink_dsa_merge_splits<<<rows * 48, 128>>>(
+        d_po, d_pml, d_qp, d_ksum, d_vsum, d_sk, d_gt, d_rpos, d_out_dec, 8, max_blks, k_far, 1, sc, virt_c);
     CK(cudaDeviceSynchronize());
 
-    // Copy back and verify against exact CPU FP64!
     std::vector<__nv_fp8_e4m3> h_ik(8 * ring * 32), h_iq(rows * 48 * 32);
     std::vector<half> h_iks(8 * ring);
     std::vector<float> h_iqs(rows * 48);
@@ -129,7 +135,7 @@ int main() {
     CK(cudaMemcpy(h_pf.data(), d_out_pf, h_pf.size() * 2, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(h_dec.data(), d_out_dec, h_dec.size() * 2, cudaMemcpyDeviceToHost));
 
-    // Check 1: FP8 Tensor Core Score vs exact CPU FP64 LSE on rows 0, 1, 7, 12 across all 8 KV heads!
+    // Check 1: FP8 TC Score
     double max_sc_err = 0.0;
     for (int r : {0, 1, 7, rows - 1}) {
         int far_hi = h_rpos[r] - kDsaWLocal;
@@ -139,24 +145,20 @@ int main() {
                 for (int m = 0; m < 6; ++m) {
                     int h = kvh * 6 + m;
                     double dot = 0.0;
-                    for (int j = 0; j < 32; ++j) {
+                    for (int j = 0; j < 32; ++j)
                         dot += double(float(h_iq[(r * 48 + h) * 32 + j])) * double(float(h_ik[(kvh * ring + kp) * 32 + j]));
-                    }
                     logits[m] = dot * double(h_iqs[r * 48 + h]) * double(__half2float(h_iks[kvh * ring + kp])) + double(h_qb[h]);
                     mx = std::max(mx, logits[m]);
                 }
                 double s = 0.0;
                 for (int m = 0; m < 6; ++m) s += std::exp(logits[m] - mx);
-                double ref_lse = mx + std::log(s);
-                double gpu_lse = ord16_to_f(h_sc[(r * 8 + kvh) * ring + (kp - kDsaWSink)]);
-                max_sc_err = std::max(max_sc_err, std::abs(ref_lse - gpu_lse));
+                max_sc_err = std::max(max_sc_err, std::abs((mx + std::log(s)) - ord16_to_f(h_sc[(r * 8 + kvh) * ring + (kp - kDsaWSink)])));
             }
         }
     }
-    printf("[TEST 1] FP8 TC mma.m16n8k32 + Warp-LSE max abs err vs CPU FP64: %.6f %s\n",
-           max_sc_err, (max_sc_err < 0.05) ? "PASS!" : "FAIL!");
+    printf("[TEST 1] FP8 TC mma.m16n8k32 + Warp-LSE max abs err: %.6f %s\n", max_sc_err, (max_sc_err < 0.05) ? "PASS!" : "FAIL!");
 
-    // Check 2: Radix Histogram Top-K uniqueness, bounds, and exact threshold match!
+    // Check 2: Deterministic STRICTLY ASCENDING Sorted Top-K!
     bool topk_ok = true;
     for (int r = 0; r < rows; ++r) {
         int far_hi = h_rpos[r] - kDsaWLocal;
@@ -166,27 +168,37 @@ int main() {
             for (int i = 0; i < n_far; ++i) sorted_sc[i] = h_sc[(r * 8 + kvh) * ring + i];
             std::nth_element(sorted_sc.begin(), sorted_sc.begin() + (n_far - k_far), sorted_sc.end());
             uint16_t ref_thr = sorted_sc[n_far - k_far];
-            std::set<int> seen;
-            int lt_cnt = 0;
+            int prev_kp = -1;
             for (int j = 0; j < k_far; ++j) {
                 int kp = h_tk[(r * 8 + kvh) * k_far + j];
-                if (kp < kDsaWSink || kp > far_hi || !seen.insert(kp).second) topk_ok = false;
-                if (h_sc[(r * 8 + kvh) * ring + (kp - kDsaWSink)] < ref_thr) lt_cnt++;
+                if (kp < kDsaWSink || kp > far_hi || kp <= prev_kp) topk_ok = false;
+                if (h_sc[(r * 8 + kvh) * ring + (kp - kDsaWSink)] < ref_thr) topk_ok = false;
+                prev_kp = kp;
             }
-            if (lt_cnt > 0) topk_ok = false;
         }
     }
-    printf("[TEST 2] O(L) Radix-Histogram Top-%d exact threshold & uniqueness: %s\n", k_far, topk_ok ? "PASS!" : "FAIL!");
+    printf("[TEST 2] Deterministic STRICTLY SORTED Radix-Histogram Top-%d: %s\n", k_far, topk_ok ? "PASS!" : "FAIL!");
 
-    // Check 3: Sparse Attention Prefill vs Decode parity AND vs exact CPU FP64!
+    // Check 3: Tensor Core Prefill vs Decode Split-K parity AND vs CPU FP64 (WITH Causal Virtual Summary Token!)
     double max_pf_dec = 0.0, max_cpu_err = 0.0;
-    for (size_t i = 0; i < h_pf.size(); ++i) {
+    for (size_t i = 0; i < h_pf.size(); ++i)
         max_pf_dec = std::max(max_pf_dec, double(std::abs(bf2f(h_pf[i]) - bf2f(h_dec[i]))));
-    }
-    // Check row=0 and row=rows-1 across all 48 heads vs CPU FP64
+
     for (int r : {0, rows - 1}) {
         int pos = h_rpos[r];
+        int blk = (pos - kDsaWLocal + 1) / kDsaPrefixBlk;
+        int n_drop = (pos - kDsaWLocal - kDsaWSink + 1) - k_far;
+        int n_blk = blk * kDsaPrefixBlk - kDsaWSink;
         for (int kvh = 0; kvh < 8; ++kvh) {
+            std::vector<double> kbar(128, 0.0), vbar(128, 0.0);
+            for (int s = kDsaWSink; s < blk * kDsaPrefixBlk; ++s) {
+                for (int d = 0; d < 128; ++d) {
+                    kbar[d] += double(bf2f(h_kc[(kvh * ring + s) * 128 + d]));
+                    vbar[d] += double(bf2f(h_vc[(kvh * ring + s) * 128 + d]));
+                }
+            }
+            for (int d = 0; d < 128; ++d) { kbar[d] /= n_blk; vbar[d] /= n_blk; }
+
             std::vector<int> keys;
             for (int i = 0; i < kDsaWSink; ++i) keys.push_back(i);
             for (int i = 0; i < k_far; ++i) keys.push_back(h_tk[(r * 8 + kvh) * k_far + i]);
@@ -200,13 +212,19 @@ int main() {
                     int kp = keys[j];
                     double dot = 0.0;
                     for (int d = 0; d < 128; ++d) dot += double(bf2f(h_qp[rh * 128 + d])) * double(bf2f(h_kc[(kvh * ring + kp) * 128 + d]));
-                    double s = dot * sc;
-                    if (pos - kp < 1024) s += double(bf2f(h_rt[rh * 1024 + (pos - kp)]));
+                    double s = dot * sc + ((pos - kp < 1024) ? double(bf2f(h_rt[rh * 1024 + (pos - kp)])) : 0.0);
                     scores[j] = s;
                     mx = std::max(mx, s);
                 }
-                double den = std::exp(double(bf2f(h_sk[rh])) - mx);
+                double qk_bar = 0.0;
+                for (int d = 0; d < 128; ++d) qk_bar += double(bf2f(h_qp[rh * 128 + d])) * kbar[d];
+                double vlogit = qk_bar * sc + std::log(double(n_drop)) + double(virt_c);
+                mx = std::max(mx, vlogit);
+
+                double den = std::exp(double(bf2f(h_sk[rh])) - mx) + std::exp(vlogit - mx);
+                double ev = std::exp(vlogit - mx);
                 std::vector<double> o(128, 0.0);
+                for (int d = 0; d < 128; ++d) o[d] = ev * vbar[d];
                 for (size_t j = 0; j < keys.size(); ++j) {
                     double p = std::exp(scores[j] - mx);
                     den += p;
@@ -220,7 +238,7 @@ int main() {
             }
         }
     }
-    printf("[TEST 3] Sparse Attn Prefill vs Decode max diff: %.6f | vs CPU FP64: %.6f %s\n",
+    printf("[TEST 3] TensorCore Prefill vs Decode max diff: %.6f | vs CPU FP64 (+VirtTok): %.6f %s\n",
            max_pf_dec, max_cpu_err, (max_pf_dec < 0.01 && max_cpu_err < 0.02) ? "PASS!" : "FAIL!");
 
     return (max_sc_err < 0.05 && topk_ok && max_pf_dec < 0.01 && max_cpu_err < 0.02) ? 0 : 1;

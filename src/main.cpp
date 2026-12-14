@@ -69,6 +69,7 @@ static void print_usage(const char* prog) {
         "Long-Context Gate-2 DSA & FP8 KV Options:\n"
         "  --dsa-weights <FILE>      8-layer GQA-8 r=32 Lightning Indexer binary weights\n"
         "  --dsa-topk <K>            Far keys retained per KV head (default: 2048)\n"
+        "  --dsa-virt-c <F>          Causal virtual summary-token logit offset (default: 0.25; <-100 disables)\n"
         "  --kv-fp8 <0|1>            Enable FP8 E4M3 global KV cache (default: 0)\n\n"
         "  -h, --help                Show this help message and exit\n",
         prog);
@@ -134,6 +135,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-ids") prompt_csv = next();
         else if (a == "--dsa-weights") cfg.dsa_weights_path = next();
         else if (a == "--dsa-topk") cfg.dsa_topk = std::stoi(next());
+        else if (a == "--dsa-virt-c") cfg.dsa_virt_c = std::stof(next());
         else if (a == "--kv-fp8") cfg.kv_fp8 = (std::stoi(next()) != 0);
         else if (a == "--gen-tokens") gen_tokens = std::stoi(next());
         else if (a == "--bench-prefill") bench_prefill_len = std::stoi(next());

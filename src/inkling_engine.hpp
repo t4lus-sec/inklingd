@@ -146,6 +146,7 @@ struct EngineConfig {
     bool profile = false;
     std::string dsa_weights_path;      // Gate-2: 8-layer GQA-8 r=32 LSE Lightning Indexer binary weights
     int dsa_topk = 2048;               // Gate-2: per-KV-head top-K far keys (in addition to W_SINK=64 + W_LOCAL=1024)
+    float dsa_virt_c = 0.25f;          // Gate-2: 1-virtual-summary-token cumulant offset (< -100 disables)
     bool kv_fp8 = false;               // Gate-2: FP8 E4M3 Global KV cache (4.06 GiB @ 256K vs 8.0 GiB BF16!)
 };
 
@@ -188,6 +189,7 @@ public:
     static constexpr int REL_DIM = Q_HEADS * D_REL;    // 768
     static constexpr int REL_EXTENT = 1024;
     static constexpr int SWA_WIN = 1024;
+    static constexpr int SWA_RING = 2 * SWA_WIN; // 2048: supports 1024-row micro-tiled SWA prefill with zero ring wraparound (+0.16 GiB)!
     static constexpr int VOCAB = 201024;
     static constexpr int UNPADDED_VOCAB = 200058;
     static constexpr int MTP_LAYERS = 5;
@@ -230,8 +232,9 @@ public:
     ExpertStore expert_store;
     MtpWeights mtp;
 
-    // KV caches (40 SWA layers ring=1024 BF16, 8 Global layers ring=max_context_aligned64 BF16 or FP8!)
+    // KV caches (40 SWA layers ring=2048 BF16, 8 Global layers ring=max_context_aligned64 BF16 or FP8!)
     int global_ring = 0;
+    int max_swa_segs = 1;
     uint16_t* d_kc[kNumLayers] = {};
     uint16_t* d_vc[kNumLayers] = {};
     __nv_fp8_e4m3* d_kc_fp8[8] = {};
@@ -248,6 +251,10 @@ public:
     float* d_dsa_qb[8] = {};           // [48]
     __nv_fp8_e4m3* d_dsa_idx_k[8] = {};// [8, global_ring, 32]
     half* d_dsa_idx_ks[8] = {};        // [8, global_ring]
+    float* d_dsa_ksum[8] = {};         // [8, dsa_max_blks, 128] causal block prefix sum for virtual summary token!
+    float* d_dsa_vsum[8] = {};         // [8, dsa_max_blks, 128]
+    int dsa_max_blks = 0;
+    int dsa_prefix_blks_done[8] = {};
     __nv_fp8_e4m3* d_dsa_idx_q = nullptr; // [max_rows, 48, 32] (in A_sub_attn)
     float* d_dsa_idx_qs = nullptr;     // [max_rows, 48] (in A_sub_attn)
     uint16_t* d_dsa_scores = nullptr;  // [dsa_m_tile, 8, global_ring] ordered-BF16 (in A_sub_attn)
