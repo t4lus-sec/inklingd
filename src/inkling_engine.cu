@@ -2062,10 +2062,28 @@ void InklingEngine::alloc_global_kv_buffers(int ring_cap) {
 
 void InklingEngine::ensure_kv_capacity(int needed_pos) {
     if (needed_pos <= global_ring) return;  // 0 ns fast path!
+    static constexpr int kHardMaxContextCap = 1048576;  // 1M native architectural ceiling
     const int max_lim = (max_context_limit > 0) ? max_context_limit : ((cfg.max_context + 63) / 64) * 64;
+    if (needed_pos > kHardMaxContextCap) {
+        throw std::runtime_error("prompt exceeds hard architectural max_context (" + std::to_string(needed_pos) +
+                                 " > " + std::to_string(kHardMaxContextCap) + ")");
+    }
     if (needed_pos > max_lim) {
-        throw std::runtime_error("prompt exceeds max_context (" + std::to_string(needed_pos) +
-                                 " > " + std::to_string(max_lim) + ")");
+        int new_lim = std::max(65536, max_lim);
+        while (new_lim < needed_pos && new_lim < kHardMaxContextCap) {
+            if (new_lim >= kHardMaxContextCap / 2) {
+                new_lim = kHardMaxContextCap;
+                break;
+            }
+            new_lim *= 2;
+        }
+        new_lim = std::min(kHardMaxContextCap, ((new_lim + 63) / 64) * 64);
+        fprintf(stderr,
+                "[inkd-kv] [NOTIFY][DYNAMIC_CONTEXT_EXPAND] needed_pos=%d exceeded max_context_limit=%d -> dynamically expanding max_context_limit to %d (evicting cold VRAM experts to PinnedRAM as needed)\n",
+                needed_pos, max_lim, new_lim);
+        fflush(stderr);
+        max_context_limit = new_lim;
+        cfg.max_context = new_lim;
     }
     const int old_ring = global_ring;
     const int new_ring = next_kv_tier(needed_pos);

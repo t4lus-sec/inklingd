@@ -1104,8 +1104,8 @@ int main(int argc, char** argv) {
                 if (slot < 0 || slot >= eng.num_slots) throw std::runtime_error("slot out of range");
                 const int base_pos = append ? eng.slot_pos[slot] : 0;
                 const int needed_pos = base_pos + static_cast<int>(tokens.size()) + 2;
-                if (needed_pos >= eng.max_context_limit) {
-                    throw std::runtime_error("PREFILL_SLOT exceeds max_context");
+                if (needed_pos >= 1048576) {
+                    throw std::runtime_error("PREFILL_SLOT exceeds hard architectural max_context (1048576)");
                 }
                 if (!eng.elastic_bank1_active) {
                     if (!append && eng.num_slots == 1 && eng.global_ring > eng.kv_init_ring &&
@@ -1168,8 +1168,8 @@ int main(int argc, char** argv) {
                     if (toks.empty()) throw std::runtime_error("empty tokens in PREFILL_MULTI");
                     if (sl < 0 || sl >= eng.num_slots) throw std::runtime_error("PREFILL_MULTI slot out of range");
                     const int base_pos = ap ? eng.slot_pos[sl] : 0;
-                    if (base_pos + static_cast<int>(toks.size()) + 2 >= eng.max_context_limit) {
-                        throw std::runtime_error("PREFILL_MULTI exceeds max_context");
+                    if (base_pos + static_cast<int>(toks.size()) + 2 >= 1048576) {
+                        throw std::runtime_error("PREFILL_MULTI exceeds hard architectural max_context (1048576)");
                     }
                     if (eng.elastic_bank1_active) {
                         eng.ensure_elastic_slot_capacity(sl, base_pos + static_cast<int>(toks.size()) + 2);
@@ -1263,8 +1263,8 @@ int main(int argc, char** argv) {
                 if (src_slot < 0 || src_slot >= eng.num_slots) {
                     throw std::runtime_error("PREFILL_FORK src_slot out of range");
                 }
-                if (static_cast<int>(toks.size()) + 2 >= eng.max_context_limit) {
-                    throw std::runtime_error("PREFILL_FORK exceeds max_context");
+                if (static_cast<int>(toks.size()) + 2 >= 1048576) {
+                    throw std::runtime_error("PREFILL_FORK exceeds hard architectural max_context (1048576)");
                 }
                 std::vector<int> slots;
                 std::vector<float> temps, top_ps;
@@ -1504,7 +1504,7 @@ int main(int argc, char** argv) {
                             reqs[i].max_emit -= static_cast<int>(so.tokens.size());
                             if ((eos_id >= 0 && last_tok == eos_id) ||
                                 reqs[i].max_emit <= 0 ||
-                                eng.slot_pos[sl] + 2 >= eng.max_context_limit) {
+                                eng.slot_pos[sl] + 2 >= 1048576) {
                                 stop_after = true;
                             }
                         }
@@ -1533,7 +1533,7 @@ int main(int argc, char** argv) {
                             reqs[i].max_emit -= 1;
                             if ((eos_id >= 0 && next_toks[i] == eos_id) ||
                                 reqs[i].max_emit <= 0 ||
-                                eng.slot_pos[sl] + 2 >= eng.max_context_limit) {
+                                eng.slot_pos[sl] + 2 >= 1048576) {
                                 stop_after = true;
                             }
                         }
@@ -1660,8 +1660,8 @@ int main(int argc, char** argv) {
                 }
                 if (max_tokens <= 0) throw std::runtime_error("GEN_BATCH max_tokens must be >= 1");
                 if (prompt.empty()) throw std::runtime_error("GEN_BATCH empty prompt");
-                if (static_cast<int>(prompt.size()) + 4 >= eng.max_context_limit) {
-                    throw std::runtime_error("GEN_BATCH prompt exceeds max_context");
+                if (static_cast<int>(prompt.size()) + 4 >= 1048576) {
+                    throw std::runtime_error("GEN_BATCH prompt exceeds hard architectural max_context (1048576)");
                 }
 
                 std::vector<uint64_t> seeds = parse_csv_u64(seeds_str);
@@ -1794,7 +1794,7 @@ int main(int argc, char** argv) {
                         if (done[b]) continue;
                         const int sl = phys_slots[b];
                         if (static_cast<int>(emitted_ids[b].size()) >= max_tokens ||
-                            eng.slot_pos[sl] + 2 >= eng.max_context_limit) {
+                            eng.slot_pos[sl] + 2 >= 1048576) {
                             done[b] = true;
                             reasons[b] = "length";
                             continue;
@@ -2889,7 +2889,7 @@ int main(int argc, char** argv) {
                     if (!rep.found) return false;
                     const char* kind = rep.ngram ? "ngram" : "cycle";
                     if (in_thinking && !forced_think_exit &&
-                        eng.cur_pos + 6 < eng.max_context_limit &&
+                        eng.cur_pos + 6 < 1048576 &&
                         static_cast<int>(emitted.size()) + 4 < max_tokens) {
                         fprintf(stderr,
                                 "[inkd-worker] Exact repetition loop inside thinking (%s P=%zu reps=%zu at gen=%zu) -> exiting thinking (allowing tool or text)\n",
@@ -2929,7 +2929,7 @@ int main(int argc, char** argv) {
                 } else {
                     while (static_cast<int>(emitted.size()) < max_tokens) {
                         const int step_need = eng.cur_pos + (use_mtp_now ? (mtp_depth + 2) : 2);
-                        if (step_need >= eng.max_context_limit) {
+                        if (step_need >= 1048576) {
                             finish_reason = "length";
                             break;
                         }
@@ -2967,7 +2967,7 @@ int main(int argc, char** argv) {
                             float st_temp = (break_steps_left > 0) ? std::max(1.0f, temp) : temp;
                             float st_topp = (break_steps_left > 0) ? 0.95f : top_p;
                             if (break_steps_left == 0 && cfg.enable_mtp && cfg.suffix_draft &&
-                                eng.cur_pos + std::min(mtp_depth, 6) + 2 < eng.max_context_limit) {
+                                eng.cur_pos + std::min(mtp_depth, 6) + 2 < 1048576) {
                                 eng.ensure_kv_capacity(eng.cur_pos + std::min(mtp_depth, 6) + 2);
                                 int rem = max_tokens - static_cast<int>(emitted.size());
                                 int pos_before = eng.cur_pos;

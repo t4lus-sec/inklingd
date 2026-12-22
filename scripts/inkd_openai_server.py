@@ -1140,6 +1140,9 @@ class WorkerClient:
             self._embed_hold_call("/internal/release", {})
         parts = ready_line.strip().split()
         self.max_context = int(parts[1]) if len(parts) > 1 else 65536
+        self.hard_max_context = 1048576
+        self.context_expansions = 0
+        self.context_expansion_events: List[Dict[str, Any]] = []
         self.num_slots = int(parts[2]) if len(parts) > 2 else 1
         self.scratch_context = int(parts[3]) if len(parts) > 3 else 0
         self.elastic_bank1_max_slots = int(parts[4]) if len(parts) > 4 else 0
@@ -1174,6 +1177,45 @@ class WorkerClient:
                 f"scratch_context={self.scratch_context})\n"
             )
         sys.stderr.flush()
+
+    def maybe_expand_max_context(self, needed_pos: int, reason: str = "") -> int:
+        """Dynamically raise `max_context` (with loud notification) when a request approaches the current tier.
+
+        `inkd_worker` calls `ensure_kv_capacity(needed_pos)` on the fly, evicting cold EXL3 experts
+        from VRAM to PinnedRAM and reallocating live KV slots seamlessly up to `hard_max_context` (1M).
+        """
+        if needed_pos <= self.max_context:
+            return self.max_context
+        if needed_pos > self.hard_max_context:
+            raise RuntimeError(
+                f"Context length {needed_pos} exceeds architectural hard ceiling {self.hard_max_context}"
+            )
+        old_lim = int(self.max_context)
+        new_lim = max(65536, old_lim)
+        while new_lim < needed_pos and new_lim < self.hard_max_context:
+            if new_lim >= self.hard_max_context // 2:
+                new_lim = self.hard_max_context
+                break
+            new_lim *= 2
+        new_lim = min(self.hard_max_context, ((new_lim + 63) // 64) * 64)
+        self.max_context = new_lim
+        self.context_expansions += 1
+        ev = {
+            "ts": time.time(),
+            "reason": str(reason or "dynamic"),
+            "needed_pos": int(needed_pos),
+            "old_max_context": old_lim,
+            "new_max_context": new_lim,
+        }
+        self.context_expansion_events.append(ev)
+        if len(self.context_expansion_events) > 32:
+            self.context_expansion_events = self.context_expansion_events[-32:]
+        sys.stderr.write(
+            f"[inkd-server] [NOTIFY][DYNAMIC_CONTEXT_EXPAND] reason={reason} needed={needed_pos} "
+            f"exceeded max_context={old_lim} -> dynamically expanding to {new_lim}\n"
+        )
+        sys.stderr.flush()
+        return new_lim
 
     @staticmethod
     def _embed_hold_call(path: str, payload: dict) -> None:
@@ -2551,13 +2593,14 @@ class ContinuousBatchScheduler:
                     ):
                         new_admits = self._assign_pending_locked()
                         for req, slot, append, delta, cached_tok in new_admits:
-                            if len(req.prompt_ids) + 4 >= self.worker.max_context:
-                                req.out_q.put((
-                                    "ERR",
-                                    f"prompt exceeds max_context ({len(req.prompt_ids)} >= {self.worker.max_context})",
-                                ))
-                            else:
-                                self._prefilling[slot] = {
+                            need_c = len(req.prompt_ids) + 4096
+                            if need_c >= self.worker.max_context:
+                                try:
+                                    self.worker.maybe_expand_max_context(need_c, reason="cb_mixed_admit")
+                                except Exception as ex_c:
+                                    req.out_q.put(("ERR", str(ex_c)))
+                                    continue
+                            self._prefilling[slot] = {
                                     "req": req,
                                     "slot": slot,
                                     "append": append,
@@ -2701,6 +2744,9 @@ class ContinuousBatchScheduler:
                 req.emitted_count += 1
                 req.out_q.put(("TOK", [nt]))
 
+                if req.cur_pos + 256 >= self.worker.max_context and req.cur_pos + 256 < self.worker.hard_max_context:
+                    self.worker.maybe_expand_max_context(req.cur_pos + 4096, reason="cb_decode")
+
                 if nt == req.eos_id:
                     dec_ms = (now - req.t_dec0) * 1000.0
                     req.out_q.put(("DONE", "stop", req.emitted_count, dec_ms, 0))
@@ -2740,6 +2786,8 @@ class ContinuousBatchScheduler:
                     req.emitted_count = 1
                     req.t_dec0 = now
 
+                    if req.cur_pos + 256 >= self.worker.max_context and req.cur_pos + 256 < self.worker.hard_max_context:
+                        self.worker.maybe_expand_max_context(req.cur_pos + 4096, reason="cb_prefill_done")
                     req.out_q.put(("PREFILL", len(req.prompt_ids), cached_tok, float(st["pf_ms_acc"])))
                     req.out_q.put(("TOK", [ft]))
                     if ft == req.eos_id:
@@ -2756,10 +2804,14 @@ class ContinuousBatchScheduler:
         # Validate context lengths before calling worker
         valid_plan: List[Tuple[_CBRequest, int, bool, List[int], int]] = []
         for req, slot, append, delta, cached_tok in admit_plan:
-            if len(req.prompt_ids) + 4 >= self.worker.max_context:
-                req.out_q.put(("ERR", f"prompt exceeds max_context ({len(req.prompt_ids)} >= {self.worker.max_context})"))
-            else:
-                valid_plan.append((req, slot, append, delta, cached_tok))
+            need_c = len(req.prompt_ids) + 4096
+            if need_c >= self.worker.max_context:
+                try:
+                    self.worker.maybe_expand_max_context(need_c, reason="cb_admit")
+                except Exception as ex_c:
+                    req.out_q.put(("ERR", str(ex_c)))
+                    continue
+            valid_plan.append((req, slot, append, delta, cached_tok))
         if not valid_plan:
             return
 
@@ -3151,6 +3203,9 @@ class ContinuousBatchScheduler:
                 req.cur_pos += 1
                 req.emitted_count += 1
                 req.out_q.put(("TOK", [nt]))
+
+                if req.cur_pos + 256 >= self.worker.max_context and req.cur_pos + 256 < self.worker.hard_max_context:
+                    self.worker.maybe_expand_max_context(req.cur_pos + 4096, reason="cb_decode")
 
                 if nt == req.eos_id:
                     dec_ms = (now - req.t_dec0) * 1000.0
@@ -6112,6 +6167,9 @@ def make_handler(
                     "status": "ok",
                     "model": model_name,
                     "max_context": worker.max_context,
+                    "hard_max_context": int(getattr(worker, "hard_max_context", 1048576)),
+                    "context_expansions": int(getattr(worker, "context_expansions", 0)),
+                    "context_expansion_events": list(getattr(worker, "context_expansion_events", [])),
                     "scratch_context": int(getattr(worker, "scratch_context", 0)),
                     "num_slots": worker.num_slots,
                     "adapter_path": worker.adapter_path,
@@ -6672,6 +6730,11 @@ def make_handler(
                                     for b in range(K):
                                         worker._batch_slot_cache[phys_slot[b]] = []
 
+                                    for b in range(K):
+                                        need_pf = len(slot_prompts[b]) + 256
+                                        if need_pf >= worker.max_context:
+                                            worker.maybe_expand_max_context(len(slot_prompts[b]) + 4096, reason="batch_prefill")
+
                                     slot_to_req: Dict[int, int] = {phys_slot[b]: b for b in range(K)}
 
                                     # Step 2: Deduplicate identical cold prompts via 1-sweep PREFILL_FORK (or FORK_SLOT fallback)
@@ -6819,6 +6882,8 @@ def make_handler(
                                         for b in range(K):
                                             if done[b]:
                                                 continue
+                                            if cur_pos[b] + 256 >= worker.max_context and cur_pos[b] + 256 < worker.hard_max_context:
+                                                worker.maybe_expand_max_context(cur_pos[b] + 4096, reason="batch_decode")
                                             rem_emit = min(slot_max[b] - len(emitted_ids[b]), worker.max_context - cur_pos[b] - 2)
                                             if rem_emit <= 0:
                                                 done[b] = True
@@ -6853,6 +6918,8 @@ def make_handler(
                                                 cur_pos[b] += len(toks_r)
                                                 if live_tracker is not None:
                                                     live_pending_toks[b].extend(toks_r)
+                                                if cur_pos[b] + 256 >= worker.max_context and cur_pos[b] + 256 < worker.hard_max_context:
+                                                    worker.maybe_expand_max_context(cur_pos[b] + 4096, reason="batch_decode_step")
                                                 if toks_r[-1] == codec.eos_id:
                                                     done[b] = True
                                                     reasons[b] = "stop"
@@ -6960,6 +7027,8 @@ def make_handler(
                                 "agg_tok_s": agg_tps,
                                 "cached_prompt_tokens": total_cached_toks,
                                 "num_slots": worker.num_slots,
+                                "max_context": worker.max_context,
+                                "context_expansions": int(getattr(worker, "context_expansions", 0)),
                             },
                         }
                         if return_token_ids:
@@ -7577,12 +7646,12 @@ def make_handler(
                     self._send_json(400, {"error": {"message": f"Batched chat completion failed: {e}"}})
                 return
 
-            if len(prompt_ids) + 2 >= worker.max_context:
-                self._send_json(
-                    400,
-                    {"error": {"message": f"Prompt length {len(prompt_ids)} exceeds max_context {worker.max_context}"}},
-                )
-                return
+            if len(prompt_ids) + 256 >= worker.max_context:
+                try:
+                    worker.maybe_expand_max_context(len(prompt_ids) + 4096, reason="chat_prefill")
+                except Exception as ex_c:
+                    self._send_json(400, {"error": {"message": str(ex_c)}})
+                    return
 
             # Use HTTP/1.1 Transfer-Encoding: chunked with periodic RFC-8259 leading-space
             # keepalives so transparent proxies (e.g. Harbor/gost) never drop long reasoning turns.
