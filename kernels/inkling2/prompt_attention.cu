@@ -242,15 +242,26 @@ constexpr int kSlideStages = 2;  // two K/V stages, then proj's 1,024 columns: t
 // Column d's 16-byte half h in the column-major proj copy, halves swapped by bit 2 of d: no bank conflicts.
 __device__ __forceinline__ int colHalf(int d, int h) { return d * kRel + ((h ^ ((d >> 2) & 1)) << 3); }
 
-// A live score's bias: rel . proj[:, d] summed as tf_ink2_rel_table sums it, then its bf16 rounding (the table's).
-__device__ __forceinline__ float relBias(const float* r, const uint16_t* cols, int d) {
-    uint32_t w[8];
-    *reinterpret_cast<uint4*>(w) = *reinterpret_cast<const uint4*>(cols + colHalf(d, 0));
-    *reinterpret_cast<uint4*>(w + 4) = *reinterpret_cast<const uint4*>(cols + colHalf(d, 1));
-    float acc = 0.0f;
-#pragma unroll
-    for (int j = 0; j < kRel; ++j) acc += r[j] * bf(static_cast<uint16_t>(w[j >> 1] >> (16 * (j & 1))));
-    return bf(tobf(acc));
+__device__ __forceinline__ float dot_bf2_pair(uint32_t ru, uint32_t wu, float acc) {
+    const float2 rf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru));
+    const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu));
+    return fmaf(rf.y, wf.y, fmaf(rf.x, wf.x, acc));
+}
+
+// A live score's bias: zero-stack-spill pass-by-value uint4 bf16x2 dual-accumulator FMA!
+__device__ __forceinline__ float relBias(uint4 rv0, uint4 rv1, const uint16_t* cols, int d) {
+    const uint4 w0 = *reinterpret_cast<const uint4*>(cols + colHalf(d, 0));
+    float acc0 = 0.0f, acc1 = 0.0f;
+    acc0 = dot_bf2_pair(rv0.x, w0.x, acc0);
+    acc1 = dot_bf2_pair(rv0.y, w0.y, acc1);
+    acc0 = dot_bf2_pair(rv0.z, w0.z, acc0);
+    acc1 = dot_bf2_pair(rv0.w, w0.w, acc1);
+    const uint4 w1 = *reinterpret_cast<const uint4*>(cols + colHalf(d, 1));
+    acc0 = dot_bf2_pair(rv1.x, w1.x, acc0);
+    acc1 = dot_bf2_pair(rv1.y, w1.y, acc1);
+    acc0 = dot_bf2_pair(rv1.z, w1.z, acc0);
+    acc1 = dot_bf2_pair(rv1.w, w1.w, acc1);
+    return bf(tobf(acc0 + acc1));
 }
 
 // Sliding prompt pairs (kPairs, key head): each 256-key chunk folded in as tf_ink2_merge folds it, then sink, gate.
@@ -342,9 +353,12 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
             float mx[2] = {-INFINITY, -INFINITY};
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                float r[kRel];
-                const uint16_t* rr = rel + prow[i] * kRel;
-                for (int j = 0; j < kRel; ++j) r[j] = bf(__ldg(rr + j));
+                uint4 rv0 = make_uint4(0u, 0u, 0u, 0u), rv1 = make_uint4(0u, 0u, 0u, 0u);
+                if (ok[i]) {
+                    const uint16_t* rr = rel + prow[i] * kRel;
+                    rv0 = __ldg(reinterpret_cast<const uint4*>(rr));
+                    rv1 = __ldg(reinterpret_cast<const uint4*>(rr + 8));
+                }
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
 #pragma unroll
@@ -352,7 +366,7 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
                         const int kp = kt + 8 * j + 2 * t + (e & 1);
                         const bool live = ok[i] && kp >= lo[i] && kp <= pos[i];
                         const int d = pos[i] - kp;
-                        const float bias = live && d < kExtent ? relBias(r, cols, d) : 0.0f;
+                        const float bias = (live && d < kExtent) ? relBias(rv0, rv1, cols, d) : 0.0f;
                         sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
                         mx[i] = fmaxf(mx[i], sc[j][e]);
                     }

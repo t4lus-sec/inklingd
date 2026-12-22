@@ -56,7 +56,12 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_embed(const int* __res
 
 #include "mix.cuh"
 
-extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const MixArgs a) { mixRow(a); }
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const __grid_constant__ MixArgs a) { mixRow(a); }
+
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_prenorm(
+    const MixArgs a, const float* __restrict__ block_rrs, int rrs_stride) {
+    mixRow(a, 1, block_rrs, rrs_stride);
+}
 
 // Up to three independent mixes of the same row count (a message site's roles), each block one row of role z.
 struct MixRoles {
@@ -101,11 +106,19 @@ __device__ __forceinline__ void mixRowsFallbackNorm(const MixArgs& a, int nq, fl
     }
 }
 
-__device__ __forceinline__ void mixRowsDynamic(const MixArgs& a, float* sh, float (*wts)[kMaxBlocks + 1], float* rr) {
+__device__ __forceinline__ void mixRowsDynamic(const MixArgs& a, float* sh, float (*wts)[kMaxBlocks + 1], float* rr,
+                                               int blocks_prenormed = 0, const float* __restrict__ block_rrs = nullptr,
+                                               int rrs_stride = 0) {
     const size_t row = blockIdx.x;
     const int C = a.C, n = a.n_blocks + 1;
     if (a.query) {
-        for (int j = 0; j < n; ++j) {
+        const int j_start = blocks_prenormed ? a.n_blocks : 0;
+        if (blocks_prenormed && threadIdx.x == 0) {
+            for (int j = 0; j < a.n_blocks; ++j) {
+                rr[j] = block_rrs ? block_rrs[static_cast<size_t>(j) * rrs_stride + row] : 1.0f;
+            }
+        }
+        for (int j = j_start; j < n; ++j) {
             float ss[1] = {0.0f};
             for (int c = threadIdx.x; c < C; c += blockDim.x) {
                 const float x = mixRowsEntry(a, row, j, c);
@@ -140,12 +153,20 @@ __device__ __forceinline__ void mixRowsDynamic(const MixArgs& a, float* sh, floa
 }
 
 template <int NQ>
-__device__ __forceinline__ void mixRowsImpl(const MixArgs& a, float* sh, float (*wts)[kMaxBlocks + 1], float* rr) {
+__device__ __forceinline__ void mixRowsImpl(const MixArgs& a, float* sh, float (*wts)[kMaxBlocks + 1], float* rr,
+                                            int blocks_prenormed = 0, const float* __restrict__ block_rrs = nullptr,
+                                            int rrs_stride = 0) {
     constexpr int kRowCache = (NQ == 1) ? kMixCache : 5;
     const size_t row = blockIdx.x;
     const int C = a.C, n = a.n_blocks + 1;
     if (a.query) {
-        for (int j = 0; j < n; ++j) {
+        const int j_start = blocks_prenormed ? a.n_blocks : 0;
+        if (blocks_prenormed && threadIdx.x == 0) {
+            for (int j = 0; j < a.n_blocks; ++j) {
+                rr[j] = block_rrs ? block_rrs[static_cast<size_t>(j) * rrs_stride + row] : 1.0f;
+            }
+        }
+        for (int j = j_start; j < n; ++j) {
             float ss[1] = {0.0f};
             for (int c = threadIdx.x; c < C; c += blockDim.x) {
                 const float x = mixRowsEntry(a, row, j, c);
@@ -232,7 +253,7 @@ __device__ __forceinline__ void mixRowsImpl(const MixArgs& a, float* sh, float (
 }
 
 // Wide calls (prompt chunks, wide verifies): the block-by-block mix, which hides its loads behind other rows.
-extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs a) {
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const __grid_constant__ MixArgs a) {
     __shared__ float sh[32 * (1 + kMaxQueries)];
     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
     __shared__ float rr[kMaxBlocks + 1];
@@ -241,6 +262,19 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs
         case 2: mixRowsImpl<2>(a, sh, wts, rr); break;
         case 3: mixRowsImpl<3>(a, sh, wts, rr); break;
         default: mixRowsDynamic(a, sh, wts, rr); break;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows_prenorm(
+    const MixArgs a, const float* __restrict__ block_rrs, int rrs_stride) {
+    __shared__ float sh[32 * (1 + kMaxQueries)];
+    __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
+    __shared__ float rr[kMaxBlocks + 1];
+    switch (a.nq) {
+        case 1: mixRowsImpl<1>(a, sh, wts, rr, 1, block_rrs, rrs_stride); break;
+        case 2: mixRowsImpl<2>(a, sh, wts, rr, 1, block_rrs, rrs_stride); break;
+        case 3: mixRowsImpl<3>(a, sh, wts, rr, 1, block_rrs, rrs_stride); break;
+        default: mixRowsDynamic(a, sh, wts, rr, 1, block_rrs, rrs_stride); break;
     }
 }
 
@@ -399,7 +433,7 @@ struct ConvArgs {
 };
 
 // Rows in blocks of 32 (z), each from its three prior inputs recomputed (same bits); block 0 owns the state.
-extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a) {
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const __grid_constant__ ConvArgs a) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int C = a.C, r0 = blockIdx.z * 32, hd = a.dyn ? c / (C / a.heads) : 0;
     const int4 sg = a.segs ? a.segs[blockIdx.y] : make_int4(0, a.rows, 0, 0);

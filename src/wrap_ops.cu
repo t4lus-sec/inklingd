@@ -8,14 +8,22 @@ void launch_ink2_embed(const int* ids, const uint16_t* table, const uint16_t* w,
     tf_ink2_embed<<<rows, 256, 0, st>>>(ids, table, w, out, C, eps);
 }
 
-void launch_ink2_mix(const InkMixArgs& a, bool wide, cudaStream_t st) {
+void launch_ink2_mix(const InkMixArgs& a, bool wide, cudaStream_t st,
+                     bool blocks_prenormed, const float* block_rrs, int rrs_stride) {
     MixArgs ma;
     static_assert(sizeof(MixArgs) == sizeof(InkMixArgs), "MixArgs size mismatch");
     std::memcpy(&ma, &a, sizeof(MixArgs));
-    if (wide)
-        tf_ink2_mix_rows<<<a.rows, 512, 0, st>>>(ma);
-    else
-        tf_ink2_mix<<<a.rows, 512, 0, st>>>(ma);
+    if (blocks_prenormed) {
+        if (wide)
+            tf_ink2_mix_rows_prenorm<<<a.rows, 512, 0, st>>>(ma, block_rrs, rrs_stride);
+        else
+            tf_ink2_mix_prenorm<<<a.rows, 512, 0, st>>>(ma, block_rrs, rrs_stride);
+    } else {
+        if (wide)
+            tf_ink2_mix_rows<<<a.rows, 512, 0, st>>>(ma);
+        else
+            tf_ink2_mix<<<a.rows, 512, 0, st>>>(ma);
+    }
 }
 
 void launch_ink2_rowdot(const uint16_t* x, const uint16_t* W, void* out, int rows, int J, int C, int out_bf16, int act, cudaStream_t st) {
@@ -32,6 +40,14 @@ void launch_ink2_conv(const InkConvArgs& a, cudaStream_t st) {
     static_assert(sizeof(ConvArgs) == sizeof(InkConvArgs), "ConvArgs size mismatch");
     std::memcpy(&ca, &a, sizeof(ConvArgs));
     dim3 grid((a.C + 127) / 128, 1, (a.rows + 31) / 32);
+    tf_ink2_conv<<<grid, 128, 0, st>>>(ca);
+}
+
+void launch_ink2_conv_batched(const InkConvArgs& a, int n_segs, int max_seg_rows, cudaStream_t st) {
+    ConvArgs ca;
+    static_assert(sizeof(ConvArgs) == sizeof(InkConvArgs), "ConvArgs size mismatch");
+    std::memcpy(&ca, &a, sizeof(ConvArgs));
+    dim3 grid((a.C + 127) / 128, n_segs, (max_seg_rows + 31) / 32);
     tf_ink2_conv<<<grid, 128, 0, st>>>(ca);
 }
 

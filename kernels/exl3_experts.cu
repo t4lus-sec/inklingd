@@ -149,12 +149,15 @@ extern "C" __global__ void tf_exl3_experts_rot_in(const RotInArgs a) {
 // Multi-warp fused gate+up rot_in: 8 warps/block (1024 dims), reads x once for both gate and up, 16x fewer CTAs.
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_experts_rot_in_fused(const RotInArgs a) {
     const int p = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int e = a.pick[p];
-    if (e < 0 || e >= a.experts) return;
     const int blk = blockIdx.y * 8 + warp;
     if (blk >= (a.k >> 7)) return;
     const int row = p / a.slots;
     const int off = blk * 128 + 4 * lane;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+    const int e = a.pick[p];
+    if (e < 0 || e >= a.experts) return;
     const uint2 x2 = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(a.x) + (size_t)row * a.x_stride + off);
     float xf[4];
     if (a.x_dtype == 1) {
@@ -187,6 +190,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_experts_rot_in_fused(c
     half hu[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) hu[j] = __float2half_rn(vu[j] * HAD_SCALE);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
     *reinterpret_cast<uint2*>(a.out1 + ooff) = *reinterpret_cast<const uint2*>(hu);
 }
 

@@ -45,6 +45,17 @@ __device__ __forceinline__ void clip(float* x, float thr) {
     for (int i = 0; i < 4; ++i) x[i] *= f;
 }
 
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
 // Per row and head: q = clip(q * q_scale) (* tau), rel = clip(rel * rel_scale) (* tau), k = clip(k), v = rms(v).
 __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, const uint16_t* __restrict__ k_raw,
                                         const uint16_t* __restrict__ v_raw, const uint16_t* __restrict__ rel_raw,
@@ -60,16 +71,27 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
     const float tau = global ? 1.0f + alpha * logf(fmaxf(static_cast<float>(pos + 1) / floor_pos, 1.0f)) : 1.0f;
     float x[4];
     if (y < heads) {
-        const uint16_t* src = q_raw + (static_cast<size_t>(row) * heads + y) * kDim;
-        for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]) * bf(q_scale[y * kDim + lane * 4 + i]);
+        // Prefetch constant q_scale & rel_scale before PDL wait!
+        const uint2 qsv = __ldg(reinterpret_cast<const uint2*>(q_scale + static_cast<size_t>(y) * kDim + lane * 4));
+        const uint16_t rsv = (lane < kRel) ? __ldg(rel_scale + static_cast<size_t>(y) * kRel + lane) : 0u;
+        pdl_wait();
+        const uint2 qrv = *reinterpret_cast<const uint2*>(q_raw + (static_cast<size_t>(row) * heads + y) * kDim + lane * 4);
+        const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qrv);
+        const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&qsv);
+        const float2 qf0 = __bfloat1622float2(q2[0]), qf1 = __bfloat1622float2(q2[1]);
+        const float2 sf0 = __bfloat1622float2(s2[0]), sf1 = __bfloat1622float2(s2[1]);
+        x[0] = qf0.x * sf0.x; x[1] = qf0.y * sf0.y;
+        x[2] = qf1.x * sf1.x; x[3] = qf1.y * sf1.y;
         clip(x, qk_clip);
-        uint16_t* dst = q_out + (static_cast<size_t>(row) * heads + y) * kDim;
-        for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = global ? tobf(bf(tobf(x[i])) * tau) : tobf(x[i]);
-        float r = lane < kRel ? bf(rel_raw[(static_cast<size_t>(row) * heads + y) * kRel + lane]) *
-                                    bf(rel_scale[y * kRel + lane])
-                              : 0.0f;
+        float r = lane < kRel ? bf(rel_raw[(static_cast<size_t>(row) * heads + y) * kRel + lane]) * bf(rsv) : 0.0f;
         const float norm = sqrtf(warpSum(r * r));
         r *= fminf(rel_clip / (norm + 1e-6f), 1.0f);
+        pdl_trigger();
+        uint16_t out_q[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out_q[i] = global ? tobf(bf(tobf(x[i])) * tau) : tobf(x[i]);
+        *reinterpret_cast<uint2*>(q_out + (static_cast<size_t>(row) * heads + y) * kDim + lane * 4) =
+            *reinterpret_cast<const uint2*>(out_q);
         if (lane < kRel) {
             const uint16_t v = global ? tobf(bf(tobf(r)) * tau) : tobf(r);
             rel_out[(static_cast<size_t>(row) * heads + y) * kRel + lane] = v;
@@ -78,17 +100,24 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
     }
     const bool key = y < heads + kv_heads;
     const int h = key ? y - heads : y - heads - kv_heads;
-    const uint16_t* src = (key ? k_raw : v_raw) + (static_cast<size_t>(row) * kv_heads + h) * kDim;
-    for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]);
+    const Seg s = segs[rseg[row]];
+    pdl_wait();
+    const uint2 kvv = *reinterpret_cast<const uint2*>((key ? k_raw : v_raw) + (static_cast<size_t>(row) * kv_heads + h) * kDim + lane * 4);
+    const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kvv);
+    const float2 kf0 = __bfloat1622float2(k2[0]), kf1 = __bfloat1622float2(k2[1]);
+    x[0] = kf0.x; x[1] = kf0.y; x[2] = kf1.x; x[3] = kf1.y;
     if (key) {
         clip(x, qk_clip);
     } else {
         const float r = rsqrtf(warpSum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]) / kDim + eps);
         for (int i = 0; i < 4; ++i) x[i] *= r;
     }
-    const Seg s = segs[rseg[row]];
-    uint16_t* dst = (key ? kc : vc) + s.off + (static_cast<size_t>(h) * ring + pos % ring) * kDim;
-    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = tobf(x[i]);
+    pdl_trigger();
+    uint16_t out_kv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out_kv[i] = tobf(x[i]);
+    uint16_t* dst = (key ? kc : vc) + s.off + (static_cast<size_t>(h) * ring + pos % ring) * kDim + lane * 4;
+    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(out_kv);
 }
 
 }  // namespace ink2
@@ -184,6 +213,7 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
         lo[i] = window > 0 ? max(0, pos[i] - window + 1) : 0;
         prow[i] = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (ok[i] ? mr[i] % group : 0);
     }
+    pdl_wait();
     for (int k = 0; k < 8; ++k) {
         for (int i = 0; i < 2; ++i) {
             const uint32_t* src = reinterpret_cast<const uint32_t*>(q + prow[i] * kDim + 16 * k + 2 * t);
@@ -309,6 +339,7 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
             }
         }
     }
+    pdl_trigger();
     for (int i = 0; i < 2; ++i) {
         // a chunk outside the row's keys stores nothing: its slot is a neighbour (row, head)'s (kernels.partialSlot)
         if (!ok[i] || c < lo[i] / chunk || c > pos[i] / chunk || b_lo > pos[i]) continue;
@@ -362,6 +393,10 @@ extern "C" __global__ void tf_ink2_merge(const float* __restrict__ part_o, const
     const int row = static_cast<int>(rh / heads), d = threadIdx.x;
     const int pos = rpos[row];
     const int lo = window > 0 ? max(0, pos - window + 1) : 0;
+    // Prefetch sink & gate (already computed before tf_ink2_attn!) BEFORE PDL wait!
+    const float sk = bf(__ldg(sink + rh)) * kLog2e;
+    const float gv = bf(__ldg(gate + rh * kDim + d));
+    pdl_wait();
     float mm = -INFINITY, ll = 0.0f, o = 0.0f;
     for (int c = lo / chunk; c <= pos / chunk; ++c) {
         float2 ml;
@@ -389,10 +424,9 @@ extern "C" __global__ void tf_ink2_merge(const float* __restrict__ part_o, const
         o = o * a + po * b;
         mm = mn;
     }
-    const float sk = bf(sink[rh]) * kLog2e;
     const float mf = fmaxf(mm, sk);
     const float a = exp2f(mm - mf);
     const float y = o * a / (ll * a + exp2f(sk - mf));
-    const float gv = bf(gate[rh * kDim + d]);
+    pdl_trigger();
     out[rh * kDim + d] = tobf(y * (1.0f / (1.0f + expf(-gv))));
 }

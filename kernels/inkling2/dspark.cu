@@ -55,26 +55,62 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_dsp_mix(const uint16_t
 }
 
 // Unlike core's add-norms: resid stays bf16 (+= fp32 partials in rank order); out = RMSNorm of the unrounded sum * w.
+// Single-pass register-cached for C <= 4608 (halves DRAM reads, 100% bit-exact!) + Hopper/Blackwell PDL!
 extern "C" __global__ void __launch_bounds__(512) tf_ink2_dsp_addnorm(uint16_t* __restrict__ resid, const float* __restrict__ parts,
                                                                       int nparts, long long part_stride, const uint16_t* __restrict__ w,
                                                                       uint16_t* __restrict__ out, int C, float eps) {
     using namespace ink2d;
     __shared__ float sh[32];
     const size_t row = blockIdx.x;
-    float ss = 0.0f;
-    for (int c = threadIdx.x; c < C; c += blockDim.x) {
-        float s = 0.0f;
-        for (int p = 0; p < nparts; ++p) s += parts[p * part_stride + row * C + c];
-        const float v = bf(resid[row * C + c]) + s;
-        ss += v * v;
-    }
-    const float r = rsqrtf(blockSum(ss, sh) / C + eps);
-    for (int c = threadIdx.x; c < C; c += blockDim.x) {
-        float s = 0.0f;
-        for (int p = 0; p < nparts; ++p) s += parts[p * part_stride + row * C + c];
-        const float v = bf(resid[row * C + c]) + s;
-        if (nparts > 0) resid[row * C + c] = tobf(v);
-        out[row * C + c] = tobf(v * r * bf(w[c]));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+    if (C <= 4608) {
+        float vals[9];
+        float ss = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const int c = threadIdx.x + k * 512;
+            if (c < C) {
+                float s = 0.0f;
+                for (int p = 0; p < nparts; ++p) s += parts[p * part_stride + row * C + c];
+                const float v = bf(resid[row * C + c]) + s;
+                vals[k] = v;
+                ss += v * v;
+            }
+        }
+        const float r = rsqrtf(blockSum(ss, sh) / C + eps);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const int c = threadIdx.x + k * 512;
+            if (c < C) {
+                const float v = vals[k];
+                if (nparts > 0) resid[row * C + c] = tobf(v);
+                out[row * C + c] = tobf(v * r * bf(w[c]));
+            }
+        }
+    } else {
+        float ss = 0.0f;
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+            float s = 0.0f;
+            for (int p = 0; p < nparts; ++p) s += parts[p * part_stride + row * C + c];
+            const float v = bf(resid[row * C + c]) + s;
+            ss += v * v;
+        }
+        const float r = rsqrtf(blockSum(ss, sh) / C + eps);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+            float s = 0.0f;
+            for (int p = 0; p < nparts; ++p) s += parts[p * part_stride + row * C + c];
+            const float v = bf(resid[row * C + c]) + s;
+            if (nparts > 0) resid[row * C + c] = tobf(v);
+            out[row * C + c] = tobf(v * r * bf(w[c]));
+        }
     }
 }
 

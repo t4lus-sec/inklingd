@@ -13,6 +13,10 @@ static void ensure_prompt_smem() {
     }
 }
 
+void prewarm_prompt_attn_smem() {
+    ensure_prompt_smem();
+}
+
 void launch_ink2_attn_prompt(
     const uint16_t* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* tab,
     const InkSeg* segs, float* part_o, float2* part_ml,

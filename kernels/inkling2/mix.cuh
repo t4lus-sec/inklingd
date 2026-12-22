@@ -29,7 +29,8 @@ __device__ __forceinline__ void mixStage(const MixArgs& a, size_t row, int c0, u
 }
 
 // Narrow calls (decode rows): staged slices; the same sums in the same order as tf_ink2_mix_rows.
-__device__ __forceinline__ void mixRow(const MixArgs& a) {
+__device__ __forceinline__ void mixRow(const MixArgs& a, int blocks_prenormed = 0,
+                                       const float* __restrict__ block_rrs = nullptr, int rrs_stride = 0) {
     constexpr int kV = (kMaxBlocks + 1) * (1 + kMaxQueries);
     __shared__ float sh[32 * kV];
     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
@@ -44,19 +45,39 @@ __device__ __forceinline__ void mixRow(const MixArgs& a) {
         return a.partial_bf16 ? bf(reinterpret_cast<const uint16_t*>(sp)[i]) : reinterpret_cast<const float*>(sp)[i];
     };
     if (a.query) {
-        // Normalize each source before its query dot; both passes retain the declared strided/shuffle reduction.
-        float ss[kMaxBlocks + 1] = {};
-        for (int c0 = 0; c0 < C; c0 += kMixCols) {
-            mixStage(a, row, c0, sb, sp);
-            for (int i = threadIdx.x; i < kMixCols && c0 + i < C; i += blockDim.x) {
-#pragma unroll
-                for (int j = 0; j < kMaxBlocks + 1; ++j)
-                    if (j < n) { const float x = entry(j, i); ss[j] += x * x; }
+        // Normalize each source before its query dot; skip committed blocks[0..n_blocks-1] when blocks_prenormed!
+        if (blocks_prenormed) {
+            float ss_p[1] = {0.0f};
+            for (int c0 = 0; c0 < C; c0 += kMixCols) {
+                mixStage(a, row, c0, sb, sp);
+                for (int i = threadIdx.x; i < kMixCols && c0 + i < C; i += blockDim.x) {
+                    const float x = entry(a.n_blocks, i);
+                    ss_p[0] += x * x;
+                }
+                __syncthreads();
+            }
+            blockSums<1>(ss_p, sh);
+            if (threadIdx.x == 0) {
+                for (int j = 0; j < a.n_blocks; ++j) {
+                    rr[j] = block_rrs ? block_rrs[static_cast<size_t>(j) * rrs_stride + row] : 1.0f;
+                }
+                rr[a.n_blocks] = rsqrtf(ss_p[0] / C + 1e-6f);
             }
             __syncthreads();
+        } else {
+            float ss[kMaxBlocks + 1] = {};
+            for (int c0 = 0; c0 < C; c0 += kMixCols) {
+                mixStage(a, row, c0, sb, sp);
+                for (int i = threadIdx.x; i < kMixCols && c0 + i < C; i += blockDim.x) {
+#pragma unroll
+                    for (int j = 0; j < kMaxBlocks + 1; ++j)
+                        if (j < n) { const float x = entry(j, i); ss[j] += x * x; }
+                }
+                __syncthreads();
+            }
+            blockSums<kMaxBlocks + 1>(ss, sh);
+            if (threadIdx.x == 0) for (int j = 0; j < n; ++j) rr[j] = rsqrtf(ss[j] / C + 1e-6f); __syncthreads();
         }
-        blockSums<kMaxBlocks + 1>(ss, sh);
-        if (threadIdx.x == 0) for (int j = 0; j < n; ++j) rr[j] = rsqrtf(ss[j] / C + 1e-6f); __syncthreads();
         float v[kV] = {};
         for (int c0 = 0; c0 < C; c0 += kMixCols) {
             mixStage(a, row, c0, sb, sp);

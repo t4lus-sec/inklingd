@@ -38,6 +38,7 @@ struct MappedSafetensors {
     size_t file_size = 0;
     size_t payload_offset = 0;
     std::unordered_map<std::string, TensorInfo> tensors;
+    std::unordered_map<std::string, std::string> metadata;
 
     MappedSafetensors() = default;
     MappedSafetensors(const MappedSafetensors&) = delete;
@@ -45,7 +46,7 @@ struct MappedSafetensors {
     MappedSafetensors(MappedSafetensors&& o) noexcept
         : path(std::move(o.path)), fd(o.fd), map_ptr(o.map_ptr),
           file_size(o.file_size), payload_offset(o.payload_offset),
-          tensors(std::move(o.tensors)) {
+          tensors(std::move(o.tensors)), metadata(std::move(o.metadata)) {
         o.fd = -1;
         o.map_ptr = nullptr;
         o.file_size = 0;
@@ -57,6 +58,22 @@ struct MappedSafetensors {
         if (fd >= 0) close(fd);
         map_ptr = nullptr;
         fd = -1;
+        file_size = 0;
+    }
+
+    // Unmap, evict OS page cache for this shard, and close fd (reclaims dead page cache immediately!).
+    void close_and_drop() {
+        if (map_ptr && map_ptr != MAP_FAILED) {
+            munmap(map_ptr, file_size);
+            map_ptr = nullptr;
+        }
+        if (fd >= 0) {
+#ifdef __linux__
+            posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+            close(fd);
+            fd = -1;
+        }
         file_size = 0;
     }
 
@@ -188,7 +205,31 @@ struct MappedSafetensors {
             if (i < n && s[i] == ':') ++i;
             skip_ws(s, n, i);
             if (key == "__metadata__") {
-                skip_value(s, n, i);
+                if (i < n && s[i] == '{') {
+                    ++i;
+                    while (i < n) {
+                        skip_ws(s, n, i);
+                        if (i < n && s[i] == '}') { ++i; break; }
+                        std::string mk = parse_string(s, n, i);
+                        skip_ws(s, n, i);
+                        if (i < n && s[i] == ':') ++i;
+                        skip_ws(s, n, i);
+                        if (i < n && s[i] == '"') {
+                            metadata.emplace(std::move(mk), parse_string(s, n, i));
+                        } else {
+                            // Capture bare scalar tokens (numbers/bools) or skip nested structures
+                            size_t v0 = i;
+                            skip_value(s, n, i);
+                            if (v0 < i && s[v0] != '{' && s[v0] != '[') {
+                                metadata.emplace(std::move(mk), std::string(s + v0, i - v0));
+                            }
+                        }
+                        skip_ws(s, n, i);
+                        if (i < n && s[i] == ',') ++i;
+                    }
+                } else {
+                    skip_value(s, n, i);
+                }
             } else {
                 if (i >= n || s[i] != '{') throw std::runtime_error("Expected tensor object for " + key);
                 ++i;

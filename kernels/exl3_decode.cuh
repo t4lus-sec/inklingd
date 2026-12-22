@@ -90,9 +90,9 @@ template <int CB>
 __device__ __forceinline__ uint32_t decode2(uint32_t s0, uint32_t s1) {
     if constexpr (CB == CB_MUL1) {
         const uint32_t x0 = s0 * 0x83DCD12Du, x1 = s1 * 0x83DCD12Du;
-        const uint32_t h0 = __dp4a(x0, 0x01010101u, 0x6400u);    // fp16 bits of 1024 + the byte sum
+        const uint32_t h0 = __dp4a(x0, 0x01010101u, 0x6400u);    // fp16 bits of 1024 + the byte sum in [0x6400, 0x67FC]
         const uint32_t h1 = __dp4a(x1, 0x01010101u, 0x6400u);
-        const uint32_t hh = (h0 & 0xffffu) | (h1 << 16);
+        const uint32_t hh = h1 * 65536u + h0;                     // bit-exact; deletes dead LOP3.LUT(..., 0xffff)
         const half2 r = __hfma2(*reinterpret_cast<const half2*>(&hh), __half2half2(__ushort_as_half(0x1eee)),
                                 __half2half2(__ushort_as_half(0xc931)));
         return *reinterpret_cast<const uint32_t*>(&r);
