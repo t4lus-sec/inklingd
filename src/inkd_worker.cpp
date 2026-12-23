@@ -119,6 +119,23 @@ static int sample_top_p(const std::vector<float>& logits, float temp, float top_
     return cands[keep - 1].second;
 }
 
+static float calc_logprob_at_temp(const std::vector<float>& logits, int tok, float temp) {
+    const int V = static_cast<int>(logits.size());
+    if (tok < 0 || tok >= V) return -INFINITY;
+    const double eff_t = (temp > 1e-5f) ? static_cast<double>(temp) : 1.0;
+    float max_l = -1e30f;
+    for (int i = 0; i < V; ++i) {
+        if (logits[i] > max_l) max_l = logits[i];
+    }
+    double sum_exp = 0.0;
+    for (int i = 0; i < V; ++i) {
+        const double d = (static_cast<double>(logits[i]) - static_cast<double>(max_l)) / eff_t;
+        if (d > -88.0) sum_exp += std::exp(d);
+    }
+    const double dl = (static_cast<double>(logits[tok]) - static_cast<double>(max_l)) / eff_t;
+    return static_cast<float>(dl - std::log(sum_exp));
+}
+
 struct RepeatLoopHit {
     bool found = false;
     size_t period = 0;
@@ -2511,6 +2528,7 @@ int main(int argc, char** argv) {
                 uint64_t seed = 42;
                 int bank_pref = -1; // -1=auto, 0=foreground(Bank 0), 1=background(Bank 1)
                 int pin_ckpt_i = 0; // 1 = pin user-turn boundary checkpoint against tool-loop eviction
+                int rl_mode_i = 0;  // 1 = emit exact target logprobs + B5 telemetry via TOK_TEL, no synthetic token injection
                 std::vector<int> prompt;
                 if (is_bin) {
                     size_t n_prompt = 0;
@@ -2519,7 +2537,7 @@ int main(int argc, char** argv) {
                         fflush(stdout);
                         continue;
                     }
-                    iss >> bank_pref >> pin_ckpt_i;
+                    iss >> bank_pref >> pin_ckpt_i >> rl_mode_i;
                     prompt.resize(n_prompt);
                     if (n_prompt > 0) {
                         if (!std::cin.read(reinterpret_cast<char*>(prompt.data()),
@@ -2541,8 +2559,8 @@ int main(int argc, char** argv) {
                     fflush(stdout);
                     continue;
                 }
-                if (static_cast<int>(prompt.size()) + 4 >= eng.main_max_context_limit()) {
-                    fprintf(stdout, "ERR prompt exceeds max_context (%zu >= %d)\n", prompt.size(), eng.main_max_context_limit());
+                if (static_cast<int>(prompt.size()) + 4 >= 1048576) {
+                    fprintf(stdout, "ERR prompt exceeds hard max_context (%zu >= 1048576)\n", prompt.size());
                     fflush(stdout);
                     continue;
                 }
@@ -2559,9 +2577,10 @@ int main(int argc, char** argv) {
                 {
                 const std::vector<ImageSpanMeta> req_img_metas = extract_image_span_metas(req_img_spans);
 
+                const bool rl_mode = (rl_mode_i != 0);
                 bool use_mtp_now = cfg.enable_mtp;
-                bool use_mtp_sampled = use_mtp_now && !mtp_greedy_mode && (temp > 1e-5f);
-                bool need_logits = use_mtp_sampled || (!use_mtp_now && (temp > 1e-5f));
+                bool use_mtp_sampled = use_mtp_now && (rl_mode || (!mtp_greedy_mode && (temp > 1e-5f)));
+                bool need_logits = rl_mode || use_mtp_sampled || (!use_mtp_now && (temp > 1e-5f));
                 std::mt19937_64 rng(seed);
 
                 // Asymmetric 2-Bank KV routing (Bank 0 = 1M ShadowKV main session, Bank 1 = 32K pure-VRAM scratch side-calls).
@@ -2814,7 +2833,17 @@ int main(int argc, char** argv) {
                 std::vector<int> emitted;
                 emitted.reserve(std::min(max_tokens, 32768));
                 emitted.push_back(cur);
-                fprintf(stdout, "TOK %d\n", cur);
+                if (rl_mode) {
+                    const float lp0 = calc_logprob_at_temp(logits, cur, temp);
+                    if (eng.loop_b5.active) {
+                        fprintf(stdout, "TOK_TEL %d|%.6f|%.6f|%u\n",
+                                cur, lp0, eng.slot_last_p_loop[0], static_cast<unsigned>(eng.slot_last_loop_action[0]));
+                    } else {
+                        fprintf(stdout, "TOK_TEL %d|%.6f||\n", cur, lp0);
+                    }
+                } else {
+                    fprintf(stdout, "TOK %d\n", cur);
+                }
                 fflush(stdout);
 
                 // Post-TOK-0 housekeeping (runs AFTER first token is flushed to client, BEFORE decode step 1 mutates KV/conv):
@@ -2888,7 +2917,7 @@ int main(int argc, char** argv) {
                     const RepeatLoopHit rep = detect_repeat_loop(emitted, rep_scan_start, ngram_scan_start, in_tool_call);
                     if (!rep.found) return false;
                     const char* kind = rep.ngram ? "ngram" : "cycle";
-                    if (in_thinking && !forced_think_exit &&
+                    if (!rl_mode && in_thinking && !forced_think_exit &&
                         eng.cur_pos + 6 < 1048576 &&
                         static_cast<int>(emitted.size()) + 4 < max_tokens) {
                         fprintf(stderr,
@@ -2943,19 +2972,51 @@ int main(int argc, char** argv) {
                             mtp_steps++;
                             active_cache.on_mtp_step(0, cur, acc, pos_before, eng.cur_pos);
                             bool hit_eos = false;
-                            fprintf(stdout, "TOK ");
+                            size_t emit_n = 0;
                             for (size_t k = 0; k < acc.size(); ++k) {
-                                if (k > 0) fputc(',', stdout);
-                                fprintf(stdout, "%d", acc[k]);
                                 emitted.push_back(acc[k]);
                                 track_block_tok(acc[k], emitted.size());
                                 cur = acc[k];
+                                emit_n = k + 1;
                                 if (acc[k] == eos_id) {
                                     hit_eos = true;
                                     break;
                                 }
                             }
-                            fputc('\n', stdout);
+                            if (rl_mode) {
+                                fprintf(stdout, "TOK_TEL ");
+                                for (size_t k = 0; k < emit_n; ++k) {
+                                    if (k > 0) fputc(',', stdout);
+                                    fprintf(stdout, "%d", acc[k]);
+                                }
+                                fputc('|', stdout);
+                                for (size_t k = 0; k < emit_n && k < eng.last_step_logprobs.size(); ++k) {
+                                    if (k > 0) fputc(',', stdout);
+                                    fprintf(stdout, "%.6f", eng.last_step_logprobs[k]);
+                                }
+                                fputc('|', stdout);
+                                if (eng.loop_b5.active) {
+                                    for (size_t k = 0; k < emit_n && k < eng.last_step_p_loops.size(); ++k) {
+                                        if (k > 0) fputc(',', stdout);
+                                        fprintf(stdout, "%.6f", eng.last_step_p_loops[k]);
+                                    }
+                                    fputc('|', stdout);
+                                    for (size_t k = 0; k < emit_n && k < eng.last_step_loop_actions.size(); ++k) {
+                                        if (k > 0) fputc(',', stdout);
+                                        fprintf(stdout, "%u", static_cast<unsigned>(eng.last_step_loop_actions[k]));
+                                    }
+                                } else {
+                                    fputc('|', stdout);
+                                }
+                                fputc('\n', stdout);
+                            } else {
+                                fprintf(stdout, "TOK ");
+                                for (size_t k = 0; k < emit_n; ++k) {
+                                    if (k > 0) fputc(',', stdout);
+                                    fprintf(stdout, "%d", acc[k]);
+                                }
+                                fputc('\n', stdout);
+                            }
                             fflush(stdout);
                             if (hit_eos) {
                                 finish_reason = "stop";
@@ -2977,19 +3038,51 @@ int main(int argc, char** argv) {
                                     mtp_steps++;
                                     active_cache.on_mtp_step(0, cur, acc, pos_before, eng.cur_pos);
                                     bool hit_eos = false;
-                                    fprintf(stdout, "TOK ");
+                                    size_t emit_n = 0;
                                     for (size_t k = 0; k < acc.size(); ++k) {
-                                        if (k > 0) fputc(',', stdout);
-                                        fprintf(stdout, "%d", acc[k]);
                                         emitted.push_back(acc[k]);
                                         track_block_tok(acc[k], emitted.size());
                                         cur = acc[k];
+                                        emit_n = k + 1;
                                         if (acc[k] == eos_id) {
                                             hit_eos = true;
                                             break;
                                         }
                                     }
-                                    fputc('\n', stdout);
+                                    if (rl_mode) {
+                                        fprintf(stdout, "TOK_TEL ");
+                                        for (size_t k = 0; k < emit_n; ++k) {
+                                            if (k > 0) fputc(',', stdout);
+                                            fprintf(stdout, "%d", acc[k]);
+                                        }
+                                        fputc('|', stdout);
+                                        for (size_t k = 0; k < emit_n && k < eng.last_step_logprobs.size(); ++k) {
+                                            if (k > 0) fputc(',', stdout);
+                                            fprintf(stdout, "%.6f", eng.last_step_logprobs[k]);
+                                        }
+                                        fputc('|', stdout);
+                                        if (eng.loop_b5.active) {
+                                            for (size_t k = 0; k < emit_n && k < eng.last_step_p_loops.size(); ++k) {
+                                                if (k > 0) fputc(',', stdout);
+                                                fprintf(stdout, "%.6f", eng.last_step_p_loops[k]);
+                                            }
+                                            fputc('|', stdout);
+                                            for (size_t k = 0; k < emit_n && k < eng.last_step_loop_actions.size(); ++k) {
+                                                if (k > 0) fputc(',', stdout);
+                                                fprintf(stdout, "%u", static_cast<unsigned>(eng.last_step_loop_actions[k]));
+                                            }
+                                        } else {
+                                            fputc('|', stdout);
+                                        }
+                                        fputc('\n', stdout);
+                                    } else {
+                                        fprintf(stdout, "TOK ");
+                                        for (size_t k = 0; k < emit_n; ++k) {
+                                            if (k > 0) fputc(',', stdout);
+                                            fprintf(stdout, "%d", acc[k]);
+                                        }
+                                        fputc('\n', stdout);
+                                    }
                                     fflush(stdout);
                                     if (hit_eos) {
                                         finish_reason = "stop";
@@ -3000,7 +3093,7 @@ int main(int argc, char** argv) {
                                 }
                             }
                             if (break_steps_left > 0) break_steps_left--;
-                            int nxt = eng.decode_step(cur, sample_step ? logits.data() : nullptr);
+                            int nxt = eng.decode_step(cur, (sample_step || rl_mode) ? logits.data() : nullptr, rng());
                             active_cache.on_step_slot(0, cur, eng.cur_pos);
                             if (forbid_think_next) {
                                 forbid_think_next = false;
@@ -3013,7 +3106,17 @@ int main(int argc, char** argv) {
                             emitted.push_back(nxt);
                             track_block_tok(nxt, emitted.size());
                             cur = nxt;
-                            fprintf(stdout, "TOK %d\n", nxt);
+                            if (rl_mode) {
+                                const float lp_nxt = calc_logprob_at_temp(logits, nxt, st_temp);
+                                if (eng.loop_b5.active) {
+                                    fprintf(stdout, "TOK_TEL %d|%.6f|%.6f|%u\n",
+                                            nxt, lp_nxt, eng.slot_last_p_loop[0], static_cast<unsigned>(eng.slot_last_loop_action[0]));
+                                } else {
+                                    fprintf(stdout, "TOK_TEL %d|%.6f||\n", nxt, lp_nxt);
+                                }
+                            } else {
+                                fprintf(stdout, "TOK %d\n", nxt);
+                            }
                             fflush(stdout);
                             if (nxt == eos_id) {
                                 finish_reason = "stop";

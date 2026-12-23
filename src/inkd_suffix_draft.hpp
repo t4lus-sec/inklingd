@@ -496,11 +496,13 @@ inline void compute_target_probs_exact(
 }
 
 struct OneHotVerifyResult {
-    std::vector<int> emitted;  // emitted tokens (length 1 .. n_verify_drafts + (bonus ? 1 : 0))
-    int accepted_drafts = 0;   // number of proposed drafts accepted
-    int tested_drafts = 0;     // number of proposed drafts tested (= accepted + rejected, before eos/max_emit stop)
-    int committed_rows = 1;    // number of input rows to commit to KV/conv/suffix index (<= n_kept_rows)
-    bool rejected = false;     // true if a draft was rejected and replaced by exact residual sample
+    std::vector<int> emitted;         // emitted tokens (length 1 .. n_verify_drafts + (bonus ? 1 : 0))
+    std::vector<float> emitted_lps;   // exact target log_softmax(softcap(logits) / eff_temp)[tok] per emitted token
+    std::vector<int> emitted_rows;    // verify row index (0 .. n_kept_rows-1) that produced each emitted token
+    int accepted_drafts = 0;          // number of proposed drafts accepted
+    int tested_drafts = 0;            // number of proposed drafts tested (= accepted + rejected, before eos/max_emit stop)
+    int committed_rows = 1;           // number of input rows to commit to KV/conv/suffix index (<= n_kept_rows)
+    bool rejected = false;            // true if a draft was rejected and replaced by exact residual sample
 };
 
 // Exact lossless speculative verification for one-hot proposals q(d) = 1.

@@ -1574,6 +1574,7 @@ class WorkerClient:
         image_spans: Optional[List[ImageSpan]] = None,
         bank_pref: int = -1,
         pin_ckpt: bool = False,
+        rl_rollout: bool = False,
     ):
         self.invalidate_batch_slot_cache()
         self._maybe_reclaim_before_generate_unlocked()
@@ -1585,7 +1586,10 @@ class WorkerClient:
                 yield ("ERR", str(e))
                 return
         if array.array("i").itemsize == 4:
-            hdr = f"GEN_BIN {max_tokens} {eos_id} {temperature:.4f} {top_p:.4f} {seed} {len(prompt_ids)} {int(bank_pref)} {1 if pin_ckpt else 0}\n"
+            hdr = (
+                f"GEN_BIN {max_tokens} {eos_id} {temperature:.4f} {top_p:.4f} "
+                f"{seed} {len(prompt_ids)} {int(bank_pref)} {1 if pin_ckpt else 0} {1 if rl_rollout else 0}\n"
+            )
             self.proc.stdin.write(hdr)
             self.proc.stdin.flush()
             arr = array.array("i", prompt_ids)
@@ -1622,6 +1626,13 @@ class WorkerClient:
                 elif ln.startswith("PREFILL "):
                     parts = ln.split()
                     yield ("PREFILL", int(parts[1]), int(parts[2]), float(parts[3]))
+                elif ln.startswith("TOK_TEL "):
+                    sec = ln[8:].split("|")
+                    tids = [int(x) for x in sec[0].split(",") if x] if len(sec) > 0 and sec[0] else []
+                    lps = [float(x) for x in sec[1].split(",") if x] if len(sec) > 1 and sec[1] else []
+                    pls = [float(x) for x in sec[2].split(",") if x] if len(sec) > 2 and sec[2] else []
+                    las = [int(x) for x in sec[3].split(",") if x] if len(sec) > 3 and sec[3] else []
+                    yield ("TOK", tids, lps, pls, las)
                 elif ln.startswith("TOK "):
                     tids = [int(x) for x in ln[4:].split(",") if x]
                     yield ("TOK", tids)
@@ -5782,24 +5793,125 @@ class LiveGenTracker:
         return "…(earlier output truncated)…\n" + s[-limit:]
 
     @staticmethod
+    def _message_text(m: Any) -> str:
+        if not isinstance(m, dict):
+            return ""
+        c = m.get("content")
+        if isinstance(c, str):
+            return c.strip()
+        if isinstance(c, list):
+            parts = []
+            for part in c:
+                if isinstance(part, str) and part.strip():
+                    parts.append(part.strip())
+                elif isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip():
+                    parts.append(part["text"].strip())
+            return "\n".join(parts)
+        return ""
+
+    @staticmethod
     def _prompt_preview_from_messages(messages: Any) -> str:
         if not isinstance(messages, list):
             return ""
-        for m in reversed(messages):
+        for m in messages:
             if not isinstance(m, dict) or m.get("role") != "user":
                 continue
-            c = m.get("content")
-            if isinstance(c, str):
-                txt = " ".join(c.split())
-                if txt:
-                    return txt[:80]
-            elif isinstance(c, list):
-                for part in c:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        txt = " ".join(part["text"].split())
-                        if txt:
-                            return txt[:80]
+            txt = " ".join(LiveGenTracker._message_text(m).split())
+            if txt:
+                return txt[:80]
         return ""
+
+    @staticmethod
+    def _initial_prompt_from_messages(messages: Any) -> str:
+        if not isinstance(messages, list):
+            return ""
+        for m in messages:
+            if isinstance(m, dict) and m.get("role") == "user":
+                txt = LiveGenTracker._message_text(m)
+                if txt:
+                    return txt[:4000]
+        return ""
+
+    @staticmethod
+    def _history_from_messages(messages: Any) -> Tuple[List[Dict[str, Any]], str]:
+        """Extract compact prior turns (user message, assistant reasoning/content/tool_calls,
+        and subsequent tool_results) plus any trailing pending user message for the current turn."""
+        if not isinstance(messages, list) or not messages:
+            return [], ""
+        history: List[Dict[str, Any]] = []
+        pending_user: List[str] = []
+        i = 0
+        n = len(messages)
+        turn_idx = 0
+        while i < n:
+            m = messages[i]
+            if not isinstance(m, dict):
+                i += 1
+                continue
+            role = m.get("role")
+            if role == "user":
+                txt = LiveGenTracker._message_text(m)
+                if txt:
+                    pending_user.append(txt[:4000])
+                i += 1
+                continue
+            if role != "assistant":
+                i += 1
+                continue
+            turn_idx += 1
+            user_msg = "\n\n".join(pending_user)[:4000] if pending_user else ""
+            pending_user.clear()
+            reasoning = str(m.get("reasoning_content") or m.get("reasoning") or "")
+            content = LiveGenTracker._message_text(m)
+            tcs_out: List[Dict[str, Any]] = []
+            raw_tcs = m.get("tool_calls")
+            if isinstance(raw_tcs, list):
+                for tc in raw_tcs[:16]:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    name = str(fn.get("name") or "tool")
+                    args = fn.get("arguments", "")
+                    if not isinstance(args, str):
+                        try:
+                            args = json.dumps(args, ensure_ascii=False)
+                        except Exception:
+                            args = str(args)
+                    tcs_out.append({"function": {"name": name, "arguments": args[:2000]}})
+            trs_out: List[Dict[str, Any]] = []
+            j = i + 1
+            while j < n:
+                nm = messages[j]
+                if not isinstance(nm, dict) or nm.get("role") != "tool":
+                    break
+                tname = str(nm.get("name") or "tool")
+                tout = LiveGenTracker._message_text(nm)
+                is_err = tout.startswith("ERROR") or ("Traceback (most recent call last)" in tout)
+                trs_out.append(
+                    {
+                        "name": tname,
+                        "output": tout[:4000],
+                        "exec_s": 0.0,
+                        "is_error": is_err,
+                    }
+                )
+                j += 1
+            history.append(
+                {
+                    "turn": turn_idx,
+                    "user_message": user_msg,
+                    "reasoning": reasoning[-8000:] if len(reasoning) > 8000 else reasoning,
+                    "content": content[-8000:] if len(content) > 8000 else content,
+                    "tool_calls": tcs_out,
+                    "tool_results": trs_out,
+                }
+            )
+            i = j
+        # Keep the most recent 40 turns to keep snapshot JSON fast & bounded.
+        if len(history) > 40:
+            history = history[-40:]
+        tail_user = "\n\n".join(pending_user)[:4000] if pending_user else ""
+        return history, tail_user
 
     @staticmethod
     def extract_meta(headers: Any, req_obj: Any, messages: Any = None) -> Dict[str, Any]:
@@ -5807,6 +5919,14 @@ class LiveGenTracker:
         if isinstance(req_obj, dict) and isinstance(req_obj.get("live_meta"), dict):
             meta.update(req_obj["live_meta"])
         if headers is not None:
+            if not meta.get("conv_id"):
+                cid = (
+                    headers.get("X-S0ma-Conversation-Id")
+                    or headers.get("X-Conversation-Id")
+                    or (req_obj.get("conversation_id") if isinstance(req_obj, dict) else None)
+                )
+                if cid:
+                    meta["conv_id"] = str(cid).strip()
             if not meta.get("run_label") and headers.get("X-S0ma-Run-Label"):
                 meta["run_label"] = str(headers.get("X-S0ma-Run-Label")).strip()
             if not meta.get("task_id") and headers.get("X-S0ma-Task-Id"):
@@ -5821,10 +5941,22 @@ class LiveGenTracker:
                     meta["turn"] = int(headers.get("X-S0ma-Turn"))
                 except ValueError:
                     pass
-        if not meta.get("task_id") and not meta.get("prompt_preview"):
+        if not meta.get("prompt_preview"):
             prev = LiveGenTracker._prompt_preview_from_messages(messages)
             if prev:
                 meta["prompt_preview"] = prev
+        if not meta.get("prompt"):
+            init_p = LiveGenTracker._initial_prompt_from_messages(messages)
+            if init_p:
+                meta["prompt"] = init_p
+        if isinstance(messages, list) and messages:
+            hist, tail_user = LiveGenTracker._history_from_messages(messages)
+            if hist:
+                meta["history"] = hist
+                if meta.get("turn") is None:
+                    meta["turn"] = len(hist) + 1
+            if tail_user:
+                meta["user_message"] = tail_user
         return meta
 
     def start(
@@ -5843,12 +5975,16 @@ class LiveGenTracker:
         mono = time.monotonic()
         rec: Dict[str, Any] = {
             "id": str(entry_id),
+            "conv_id": str(m.get("conv_id") or ""),
             "slot": slot,
             "run_label": str(m.get("run_label") or ""),
             "task_id": str(m.get("task_id") or ""),
             "rollout_idx": m.get("rollout_idx"),
             "turn": int(m.get("turn") or 1),
             "prompt_preview": str(m.get("prompt_preview") or ""),
+            "prompt": str(m.get("prompt") or ""),
+            "user_message": str(m.get("user_message") or ""),
+            "history": m.get("history") if isinstance(m.get("history"), list) else [],
             "phase": phase,
             "prompt_toks": int(prompt_toks),
             "cached_toks": 0,
@@ -5978,7 +6114,16 @@ class LiveGenTracker:
                 rec["tool_calls"] = list(tool_calls)
             rec["phase"] = "error" if rec["error"] else "done"
             rec["updated_at"] = now
-            self._recent.insert(0, self._public_copy(rec))
+            pub = self._public_copy(rec)
+            # Keep full `history` only on the newest finished turn of a conversation so
+            # `_recent` snapshots stay compact instead of duplicating 40-turn histories 32x.
+            if pub.get("history"):
+                same_key = (pub.get("conv_id") or "", pub.get("task_id") or "", pub.get("rollout_idx"), pub.get("prompt_preview") or "")
+                for older in self._recent:
+                    older_key = (older.get("conv_id") or "", older.get("task_id") or "", older.get("rollout_idx"), older.get("prompt_preview") or "")
+                    if older_key == same_key and older.get("history"):
+                        older["history"] = []
+            self._recent.insert(0, pub)
             if len(self._recent) > self.MAX_RECENT:
                 del self._recent[self.MAX_RECENT :]
         self._flush_snapshot(force=True)
@@ -7330,6 +7475,7 @@ def make_handler(
                             yield from worker.generate_stream(
                                 prompt_ids, max_tokens, codec.eos_id, temperature, top_p, seed,
                                 image_spans=image_spans, bank_pref=bank_pref, pin_ckpt=pin_ckpt,
+                                rl_rollout=rl_rollout,
                             )
                 else:
                     t_lw0 = time.monotonic()
@@ -7345,6 +7491,7 @@ def make_handler(
                             yield from worker.generate_stream(
                                 prompt_ids, max_tokens, codec.eos_id, temperature, top_p, seed,
                                 image_spans=image_spans, bank_pref=bank_pref, pin_ckpt=pin_ckpt,
+                                rl_rollout=rl_rollout,
                             )
                         finally:
                             worker.lock.release()
@@ -7354,6 +7501,7 @@ def make_handler(
                             yield from worker.generate_stream(
                                 prompt_ids, max_tokens, codec.eos_id, temperature, top_p, seed,
                                 image_spans=image_spans, bank_pref=bank_pref, pin_ckpt=pin_ckpt,
+                                rl_rollout=rl_rollout,
                             )
 
             if stream:

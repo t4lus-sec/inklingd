@@ -1994,6 +1994,10 @@ struct alignas(16) MtpVerifyRowOut {
     int   residual_id; // exact Gumbel-max sample from truncated target \ {draft_id}
     int   full_id;     // exact Gumbel-max sample from full truncated target (used for bonus row)
     int   argmax_id;   // exact argmax
+    float lp_draft;    // exact log_softmax(softcap(logits) / eff_temp)[draft_id]
+    float lp_residual; // exact log_softmax(softcap(logits) / eff_temp)[residual_id]
+    float lp_full;     // exact log_softmax(softcap(logits) / eff_temp)[full_id]
+    float pad;
 };
 #endif
 
@@ -2625,14 +2629,23 @@ __global__ void __launch_bounds__(256) ink_mtp_verify_p4b_sample(
     const SlotSampleParams p = params[b];
     const int draft_id = draft_ids[b];
     const bool is_greedy = (p.temp <= 1e-5f);
+    const float* row = logits + static_cast<size_t>(b) * V;
     if (is_greedy) {
         if (blk == 0 && tid == 0) {
             const int am = sc->row_argmax[b];
+            const float max_l = sc->row_max[b];
+            const double log_z = log(sc->row_sum[b]);
             MtpVerifyRowOut r;
             r.p_draft = (draft_id == am) ? 1.0f : 0.0f;
             r.residual_id = am;
             r.full_id = am;
             r.argmax_id = am;
+            r.lp_full = static_cast<float>(-log_z);
+            r.lp_residual = r.lp_full;
+            r.lp_draft = (draft_id >= 0 && draft_id < V)
+                ? static_cast<float>((static_cast<double>(row[draft_id]) - static_cast<double>(max_l)) - log_z)
+                : 0.0f;
+            r.pad = 0.0f;
             out[b] = r;
         }
         return;
@@ -2649,7 +2662,6 @@ __global__ void __launch_bounds__(256) ink_mtp_verify_p4b_sample(
     const float* q_row = use_q ? (q_probs + static_cast<size_t>(b) * q_v) : nullptr;
     const uint64_t res_seed = p.seed ^ 0x9e3779b97f4a7c15ULL;
 
-    const float* row = logits + static_cast<size_t>(b) * V;
     const int step = kSampleBlks * 256;
 
     float best_full_g = -INFINITY;
@@ -2784,11 +2796,21 @@ __global__ void __launch_bounds__(256) ink_mtp_verify_p4b_sample(
                 if (draft_id >= 0 && chosen_full == draft_id) acc_p = 1.0;
             }
         }
+        const double log_z = log(sc->row_sum[b]);
+        auto calc_lp = [&](int tok) -> float {
+            if (tok < 0 || tok >= V) return -INFINITY;
+            const double dl = (static_cast<double>(row[tok]) - static_cast<double>(max_l)) / static_cast<double>(eff_temp);
+            return static_cast<float>(dl - log_z);
+        };
         MtpVerifyRowOut r;
         r.p_draft = static_cast<float>(acc_p);
         r.residual_id = chosen_res;
         r.full_id = chosen_full;
         r.argmax_id = am;
+        r.lp_draft = (draft_id >= 0 && draft_id < V) ? calc_lp(draft_id) : 0.0f;
+        r.lp_residual = calc_lp(chosen_res);
+        r.lp_full = calc_lp(chosen_full);
+        r.pad = 0.0f;
         out[b] = r;
     }
 }

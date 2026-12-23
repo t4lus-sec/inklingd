@@ -361,6 +361,10 @@ struct alignas(16) MtpVerifyRowOut {
     int   residual_id; // exact Gumbel-max sample from truncated target \ {draft_id}
     int   full_id;     // exact Gumbel-max sample from full truncated target (used for bonus row)
     int   argmax_id;   // exact argmax
+    float lp_draft;    // exact log_softmax(softcap(logits) / eff_temp)[draft_id]
+    float lp_residual; // exact log_softmax(softcap(logits) / eff_temp)[residual_id]
+    float lp_full;     // exact log_softmax(softcap(logits) / eff_temp)[full_id]
+    float pad;
 };
 #endif
 
@@ -872,6 +876,10 @@ public:
     cudaEvent_t ev_l[kNumLayers][10] = {};
     float slot_last_p_loop[kMaxSlotsCap] = {};
     uint8_t slot_last_loop_action[kMaxSlotsCap] = {};
+    // Per-token exact on-policy telemetry populated by B=1 decode_step_mtp_sampled / decode_step_suffix_sampled:
+    std::vector<float> last_step_logprobs;
+    std::vector<float> last_step_p_loops;
+    std::vector<uint8_t> last_step_loop_actions;
     uint8_t slot_stochastic_halt[kMaxSlotsCap] = {}; // 0=inherit, 1=force det, 2=force stoch
     inline bool slot_is_stochastic(int sl) const {
         if (sl >= 0 && sl < kMaxSlotsCap) {
@@ -1172,7 +1180,7 @@ public:
     // Block-manifold & zero-shot T=2 loop probe helper (single-chunk rows <= max_batch_rows, returns last n_eval full logits)
     void probe_forward_logits(const std::vector<int>& tokens, int n_eval, std::vector<float>& out_logits,
                               std::vector<uint16_t>* out_blocks_9 = nullptr);
-    int decode_step(int token_id, float* out_logits = nullptr);
+    int decode_step(int token_id, float* out_logits = nullptr, uint64_t step_seed = 42ull);
 
     // Block-8 MTP DSpark absorb + draft + verify (exact lossless greedy parity!)
     void mtp_absorb(int start_pos, int rows);

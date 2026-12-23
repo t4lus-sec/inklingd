@@ -9348,11 +9348,22 @@ void InklingEngine::probe_forward_logits(
     cudaFree(d_probe_logits);
 }
 
-int InklingEngine::decode_step(int token_id, float* out_logits) {
+int InklingEngine::decode_step(int token_id, float* out_logits, uint64_t step_seed) {
     ensure_kv_capacity(cur_pos + 1);
     std::vector<int> gr;
     int start_p = cur_pos;
-    forward_chunk(&token_id, 1, false, cfg.enable_mtp, gr, out_logits);
+    int seg_slot = 0, seg_p0 = cur_pos, seg_nr = 1;
+    uint8_t seg_is_dec = 1u;
+    uint64_t seg_seed = step_seed;
+    forward_chunk_impl(
+        &token_id, 1, /*n_batch_segs=*/1,
+        &seg_slot, &seg_p0, &seg_nr,
+        /*all_logits=*/false, /*capture_taps=*/cfg.enable_mtp,
+        /*gpu_sample=*/false, nullptr,
+        gr, nullptr, out_logits, /*capture_conv_hist=*/false,
+        /*n_sample_rows=*/0, nullptr, /*skip_logits=*/false,
+        /*allow_h1=*/false, nullptr, nullptr, nullptr, false, false, 0,
+        &seg_is_dec, &seg_seed, nullptr);
     if (cfg.enable_mtp) {
         mtp_absorb(start_p, 1);
         if (cfg.suffix_draft) suffix_index.push(token_id);
@@ -9866,6 +9877,8 @@ inline OneHotVerifyResult verify_onehot_from_gpu_rows(
         res.tested_drafts++;
         if (u < pd) {
             res.emitted.push_back(d);
+            res.emitted_lps.push_back(gpu_rows[i].lp_draft);
+            res.emitted_rows.push_back(i);
             res.accepted_drafts++;
             if ((eos_id >= 0 && d == eos_id) || static_cast<int>(res.emitted.size()) >= max_emit) {
                 break;
@@ -9873,6 +9886,8 @@ inline OneHotVerifyResult verify_onehot_from_gpu_rows(
             if (res.committed_rows < n_kept_rows) res.committed_rows++;
         } else {
             res.emitted.push_back(gpu_rows[i].residual_id);
+            res.emitted_lps.push_back(gpu_rows[i].lp_residual);
+            res.emitted_rows.push_back(i);
             res.rejected = true;
             break;
         }
@@ -9885,6 +9900,8 @@ inline OneHotVerifyResult verify_onehot_from_gpu_rows(
         static_cast<int>(res.emitted.size()) < max_emit &&
         (res.emitted.empty() || eos_id < 0 || res.emitted.back() != eos_id)) {
         res.emitted.push_back(gpu_rows[n_drafts].full_id);
+        res.emitted_lps.push_back(gpu_rows[n_drafts].lp_full);
+        res.emitted_rows.push_back(n_drafts);
     }
     return res;
 }
@@ -9924,16 +9941,35 @@ std::vector<int> InklingEngine::decode_step_suffix_sampled(
     int seg_slot = 0;
     int seg_p0 = start_pos;
     int seg_nr = n_in;
+    uint8_t seg_is_dec = 1u;
+    uint64_t seg_seed = step_seed;
     forward_chunk_impl(
         verify_in.data(), n_in, /*n_batch_segs=*/1,
         &seg_slot, &seg_p0, &seg_nr,
         /*all_logits=*/true, /*capture_taps=*/true, /*gpu_sample=*/false, sp,
         target_greedy, nullptr, nullptr, /*capture_conv_hist=*/true,
         /*n_sample_rows=*/0, /*sample_row_indices=*/nullptr, /*skip_logits=*/false,
-        /*allow_h1=*/true, /*out_logits_all=*/nullptr, draft_ids, gpu_rows, /*mtp_verify_use_q=*/false);
+        /*allow_h1=*/true, /*out_logits_all=*/nullptr, draft_ids, gpu_rows, /*mtp_verify_use_q=*/false,
+        /*skip_l47_tail=*/false, /*super_sub_chunk=*/0, &seg_is_dec, &seg_seed, nullptr);
 
     const int r_kept = static_cast<int>(target_greedy.size());
     OneHotVerifyResult vr = verify_onehot_from_gpu_rows(gpu_rows, r_kept, copy_drafts, rng, eos_id, max_emit);
+
+    last_step_logprobs = vr.emitted_lps;
+    last_step_p_loops.clear();
+    last_step_loop_actions.clear();
+    if (loop_b5.active) {
+        last_step_p_loops.reserve(vr.emitted_rows.size());
+        last_step_loop_actions.reserve(vr.emitted_rows.size());
+        for (int row_idx : vr.emitted_rows) {
+            last_step_p_loops.push_back(loop_b5.h_p_loop_pin[row_idx]);
+            last_step_loop_actions.push_back(loop_b5.h_action_pin[row_idx] != 0u ? 1u : 0u);
+        }
+        if (!last_step_p_loops.empty()) {
+            slot_last_p_loop[0] = last_step_p_loops.back();
+            slot_last_loop_action[0] = last_step_loop_actions.back();
+        }
+    }
 
     spec_stats.copy_steps++;
     spec_stats.copy_drafted += static_cast<uint64_t>(eff_depth);
@@ -10049,17 +10085,36 @@ std::vector<int> InklingEngine::decode_step_mtp_sampled(
     int seg_slot = 0;
     int seg_p0 = start_pos;
     int seg_nr = n_in;
+    uint8_t seg_is_dec = 1u;
+    uint64_t seg_seed = step_seed;
     forward_chunk_impl(
         verify_in.data(), n_in, /*n_batch_segs=*/1,
         &seg_slot, &seg_p0, &seg_nr,
         /*all_logits=*/true, /*capture_taps=*/true, /*gpu_sample=*/false, sp,
         target_greedy, nullptr, nullptr, /*capture_conv_hist=*/true,
         /*n_sample_rows=*/0, /*sample_row_indices=*/nullptr, /*skip_logits=*/false,
-        /*allow_h1=*/true, /*out_logits_all=*/nullptr, draft_ids, gpu_rows, use_q_draft);
+        /*allow_h1=*/true, /*out_logits_all=*/nullptr, draft_ids, gpu_rows, use_q_draft,
+        /*skip_l47_tail=*/false, /*super_sub_chunk=*/0, &seg_is_dec, &seg_seed, nullptr);
 
     // 3. Exact lossless speculative verification at requested (temp, top_p)
     const int r_kept = static_cast<int>(target_greedy.size());
     OneHotVerifyResult vr = verify_onehot_from_gpu_rows(gpu_rows, r_kept, drafted, rng, eos_id, max_emit);
+
+    last_step_logprobs = vr.emitted_lps;
+    last_step_p_loops.clear();
+    last_step_loop_actions.clear();
+    if (loop_b5.active) {
+        last_step_p_loops.reserve(vr.emitted_rows.size());
+        last_step_loop_actions.reserve(vr.emitted_rows.size());
+        for (int row_idx : vr.emitted_rows) {
+            last_step_p_loops.push_back(loop_b5.h_p_loop_pin[row_idx]);
+            last_step_loop_actions.push_back(loop_b5.h_action_pin[row_idx] != 0u ? 1u : 0u);
+        }
+        if (!last_step_p_loops.empty()) {
+            slot_last_p_loop[0] = last_step_p_loops.back();
+            slot_last_loop_action[0] = last_step_loop_actions.back();
+        }
+    }
 
     if (used_copy) {
         spec_stats.copy_steps++;
