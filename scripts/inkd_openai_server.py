@@ -2470,8 +2470,13 @@ class ContinuousBatchScheduler:
         temperature: float,
         top_p: float,
         seed: int,
+        stochastic_halt: bool = False,
+        disable_spec: bool = False,
     ):
-        req = _CBRequest(prompt_ids, max_tokens, eos_id, temperature, top_p, seed)
+        req = _CBRequest(
+            prompt_ids, max_tokens, eos_id, temperature, top_p, seed,
+            stochastic_halt=stochastic_halt, disable_spec=disable_spec,
+        )
         with self._cond:
             self.stats["total_requests"] += 1
             self._pending.append(req)
@@ -2742,7 +2747,10 @@ class ContinuousBatchScheduler:
                 req.cur_tok = nt
                 req.cur_pos = int(r.get("pos", req.cur_pos + 1))
                 req.emitted_count += 1
-                req.out_q.put(("TOK", [nt]))
+                lps_m = [float(r["logprob"])] if "logprob" in r else []
+                pls_m = [float(r["p_loop"])] if "p_loop" in r else []
+                las_m = [int(r["loop_action"])] if "loop_action" in r else []
+                req.out_q.put(("TOK", [nt], lps_m, pls_m, las_m))
 
                 if req.cur_pos + 256 >= self.worker.max_context and req.cur_pos + 256 < self.worker.hard_max_context:
                     self.worker.maybe_expand_max_context(req.cur_pos + 4096, reason="cb_decode")
@@ -2788,8 +2796,11 @@ class ContinuousBatchScheduler:
 
                     if req.cur_pos + 256 >= self.worker.max_context and req.cur_pos + 256 < self.worker.hard_max_context:
                         self.worker.maybe_expand_max_context(req.cur_pos + 4096, reason="cb_prefill_done")
+                    lps_p = [float(r["logprob"])] if "logprob" in r else []
+                    pls_p = [float(r["p_loop"])] if "p_loop" in r else []
+                    las_p = [int(r["loop_action"])] if "loop_action" in r else []
                     req.out_q.put(("PREFILL", len(req.prompt_ids), cached_tok, float(st["pf_ms_acc"])))
-                    req.out_q.put(("TOK", [ft]))
+                    req.out_q.put(("TOK", [ft], lps_p, pls_p, las_p))
                     if ft == req.eos_id:
                         req.out_q.put(("DONE", "stop", 1, 0.0, 0))
                     elif req.max_tokens <= 1 or req.cur_pos + 2 >= self.worker.max_context:
@@ -3082,8 +3093,11 @@ class ContinuousBatchScheduler:
                 req.emitted_count = 1
                 req.t_dec0 = now
 
+                lps_a = [float(r["logprob"])] if "logprob" in r else []
+                pls_a = [float(r["p_loop"])] if "p_loop" in r else []
+                las_a = [int(r["loop_action"])] if "loop_action" in r else []
                 req.out_q.put(("PREFILL", len(req.prompt_ids), cached_tok, float(r.get("prefill_ms", pf_ms))))
-                req.out_q.put(("TOK", [ft]))
+                req.out_q.put(("TOK", [ft], lps_a, pls_a, las_a))
                 if ft == req.eos_id:
                     req.out_q.put(("DONE", "stop", 1, 0.0, 0))
                 elif req.max_tokens <= 1 or req.cur_pos + 2 >= self.worker.max_context:
@@ -3099,6 +3113,7 @@ class ContinuousBatchScheduler:
         use_spec = (
             self.batch_suffix_draft
             and len(eos_ids) == 1
+            and not any(req.disable_spec for _sl, req in step_batch_reqs)
             and hasattr(self.worker, "_step_batch_spec_unlocked")
         )
         if use_spec:
@@ -3149,7 +3164,13 @@ class ContinuousBatchScheduler:
                     req.cur_pos += len(toks)
                     req.emitted_count += len(toks)
                     self.stats["total_spec_tokens_emitted"] += len(toks)
-                    req.out_q.put(("TOK", toks))
+                    lps_s = [float(x) for x in (r.get("logprobs") or [])]
+                    pls_s = [float(x) for x in (r.get("p_loops") or [])]
+                    las_s = [int(x) for x in (r.get("loop_actions") or [])]
+                    req.out_q.put(("TOK", toks, lps_s, pls_s, las_s))
+
+                    if req.cur_pos + 256 >= self.worker.max_context and req.cur_pos + 256 < self.worker.hard_max_context:
+                        self.worker.maybe_expand_max_context(req.cur_pos + 4096, reason="cb_decode_spec")
 
                     if toks[-1] == req.eos_id:
                         dec_ms = (now - req.t_dec0) * 1000.0
@@ -3202,7 +3223,10 @@ class ContinuousBatchScheduler:
                 req.cur_tok = nt
                 req.cur_pos += 1
                 req.emitted_count += 1
-                req.out_q.put(("TOK", [nt]))
+                lps_b = [float(r["logprob"])] if "logprob" in r else []
+                pls_b = [float(r["p_loop"])] if "p_loop" in r else []
+                las_b = [int(r["loop_action"])] if "loop_action" in r else []
+                req.out_q.put(("TOK", [nt], lps_b, pls_b, las_b))
 
                 if req.cur_pos + 256 >= self.worker.max_context and req.cur_pos + 256 < self.worker.hard_max_context:
                     self.worker.maybe_expand_max_context(req.cur_pos + 4096, reason="cb_decode")
@@ -7170,7 +7194,10 @@ def make_handler(
             )
             rl_rollout = bool(req.get("rl_rollout", False))
             stochastic_halt = bool(req.get("stochastic_halt", rl_rollout))
-            disable_spec = bool(req.get("disable_spec", rl_rollout))
+            # Dedicated multi-slot ContinuousBatchScheduler uses 100% lossless exact-logprob Batched Suffix Copy-Draft
+            # (`STEP_BATCH_SPEC`), so allow spec by default there; keep spec disabled by default on DualBank Bank-1 (MTP).
+            default_disable_spec = rl_rollout if (dual_bank is not None) else False
+            disable_spec = bool(req.get("disable_spec", default_disable_spec))
             want_lp_single = bool(req.get("logprobs", False)) or bool(req.get("return_logprobs", False)) or rl_rollout
             want_depth_tel = bool(req.get("return_depth_telemetry", False)) or rl_rollout
             return_token_ids = bool(req.get("return_token_ids", False)) or rl_rollout
@@ -7291,7 +7318,10 @@ def make_handler(
                         disable_spec=disable_spec,
                     )
                 elif scheduler is not None and not image_spans:
-                    yield from scheduler.submit_stream(prompt_ids, max_tokens, codec.eos_id, temperature, top_p, seed)
+                    yield from scheduler.submit_stream(
+                        prompt_ids, max_tokens, codec.eos_id, temperature, top_p, seed,
+                        stochastic_halt=stochastic_halt, disable_spec=disable_spec,
+                    )
                 elif scheduler is not None and image_spans:
                     t_lw0 = time.monotonic()
                     with _exclusive(invalidate_all=True):

@@ -8793,7 +8793,7 @@ void InklingEngine::decode_step_batch_spec(
     const bool spec_ready = ((num_slots > 1) || elastic_bank1_active) && cfg.batch_suffix_draft &&
                             !slot_suffix_indices.empty() && d_conv_bak_buf && d_conv_hist_buf &&
                             d_batch_verify_out && h_batch_verify_out_pin && d_conv_rewind_reqs;
-    const int max_k = std::max(1, std::min(3, cfg.batch_spec_depth));
+    const int max_k = std::max(1, std::min(6, cfg.batch_spec_depth));
     std::vector<std::vector<int>> drafts(static_cast<size_t>(B));
     std::vector<int> match_ns(static_cast<size_t>(B), 0);
     int total_drafts = 0;
